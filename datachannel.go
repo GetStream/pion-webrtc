@@ -185,6 +185,9 @@ func (d *DataChannel) open(sctpTransport *SCTPTransport) error { //nolint:cyclop
 
 		return errors.Join(err, stream.Close())
 	}
+	if d.negotiated {
+		sctpTransport.negotiatedDataChannelOpened.Store(true)
+	}
 
 	// bufferedAmountLowThreshold and onBufferedAmountLow might be set earlier
 	d.mu.Lock()
