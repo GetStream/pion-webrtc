@@ -13,9 +13,10 @@ import (
 	"net"
 	"time"
 
-	"github.com/pion/dtls/v3"
-	dtlsElliptic "github.com/pion/dtls/v3/pkg/crypto/elliptic"
-	"github.com/pion/dtls/v3/pkg/protocol/handshake"
+	"github.com/pion/dtls/v4"
+	dtlsCipherSuite "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
+	dtlsElliptic "github.com/pion/dtls/v4/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
 	"github.com/pion/stun/v4"
@@ -77,11 +78,11 @@ type SettingEngine struct {
 		clientCAs                     *x509.CertPool
 		rootCAs                       *x509.CertPool
 		keyLogWriter                  io.Writer
-		cipherSuites                  []dtls.CipherSuiteID
-		customCipherSuites            func() []dtls.CipherSuite
+		cipherSuites                  []dtlsCipherSuite.ID
+		customCipherSuites            func() []dtlsCipherSuite.Suite
 		clientHelloMessageHook        func(handshake.MessageClientHello) handshake.Message
 		serverHelloMessageHook        func(handshake.MessageServerHello) handshake.Message
-		certificateRequestMessageHook func(handshake.MessageCertificateRequest) handshake.Message
+		certificateRequestMessageHook func(handshake.Message) handshake.Message
 		supportedProtocols            []string
 	}
 	sctp struct {
@@ -634,13 +635,13 @@ func (e *SettingEngine) SetSCTPMaxMessageSize(maxMessageSize uint32) {
 // SetDTLSCipherSuites allows the user to specify a list of DTLS CipherSuites.
 // This allow to control which ciphers implemented by pion/dtls are used during the DTLS handshake.
 // It can be used for DTLS connection hardening.
-func (e *SettingEngine) SetDTLSCipherSuites(cipherSuites ...dtls.CipherSuiteID) {
+func (e *SettingEngine) SetDTLSCipherSuites(cipherSuites ...dtlsCipherSuite.ID) {
 	e.dtls.cipherSuites = cipherSuites
 }
 
 // SetDTLSCustomerCipherSuites allows the user to specify a list of custom DTLS CipherSuites.
 // It allows to use custom/private DTLS CipherSuites in addition to the ones implemented by pion/dtls.
-func (e *SettingEngine) SetDTLSCustomerCipherSuites(customCipherSuites func() []dtls.CipherSuite) {
+func (e *SettingEngine) SetDTLSCustomerCipherSuites(customCipherSuites func() []dtlsCipherSuite.Suite) {
 	e.dtls.customCipherSuites = customCipherSuites
 }
 
@@ -657,9 +658,10 @@ func (e *SettingEngine) SetDTLSServerHelloMessageHook(hook func(handshake.Messag
 }
 
 // SetDTLSCertificateRequestMessageHook if not nil, is called when a DTLS Certificate Request message is sent
-// from a client. The returned handshake message replaces the original message.
+// from a client. The returned handshake message replaces the original message. The hook receives a
+// *dtls12.MessageCertificateRequest or a *dtls13.MessageCertificateRequest (pion/dtls/v4).
 func (e *SettingEngine) SetDTLSCertificateRequestMessageHook(
-	hook func(handshake.MessageCertificateRequest) handshake.Message,
+	hook func(handshake.Message) handshake.Message,
 ) {
 	e.dtls.certificateRequestMessageHook = hook
 }
