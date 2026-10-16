@@ -47,6 +47,12 @@ func (e *Endpoint) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// ReadWithAttributes reads a packet and replaces attrs with the metadata the
+// underlying conn reported for it, such as its ECN codepoint.
+func (e *Endpoint) ReadWithAttributes(p []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
+	return e.buffer.Read(p, attrs)
+}
+
 // ReadFrom reads a packet of len(p) bytes from the underlying conn
 // that are matched by the associated MuxFunc.
 func (e *Endpoint) ReadFrom(p []byte) (int, net.Addr, error) {

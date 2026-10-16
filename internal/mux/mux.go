@@ -117,9 +117,18 @@ func (m *Mux) readLoop() {
 		close(m.closedCh)
 	}()
 
+	attrReader, readsAttributes := m.nextConn.(attributeReader)
+	var attrs packetio.Attributes
+
 	buf := make([]byte, m.bufferSize)
 	for {
-		n, err := m.nextConn.Read(buf)
+		var n int
+		var err error
+		if readsAttributes {
+			n, attrs, err = attrReader.ReadWithAttributes(buf, attrs)
+		} else {
+			n, err = m.nextConn.Read(buf)
+		}
 		switch {
 		case errors.Is(err, io.EOF), errors.Is(err, ice.ErrClosed):
 			return
@@ -133,7 +142,7 @@ func (m *Mux) readLoop() {
 			return
 		}
 
-		if err = m.dispatch(buf[:n]); err != nil {
+		if err = m.dispatch(buf[:n], attrs); err != nil {
 			if errors.Is(err, io.ErrClosedPipe) {
 				// if the buffer was closed, that's not an error we care to report
 				return
@@ -145,7 +154,13 @@ func (m *Mux) readLoop() {
 	}
 }
 
-func (m *Mux) dispatch(buf []byte) error {
+// attributeReader is implemented by connections that report per-packet metadata,
+// such as the ECN codepoint read by ice.Conn.
+type attributeReader interface {
+	ReadWithAttributes(p []byte, attrs packetio.Attributes) (int, packetio.Attributes, error)
+}
+
+func (m *Mux) dispatch(buf []byte, attrs packetio.Attributes) error {
 	if len(buf) == 0 {
 		m.log.Warnf("Warning: mux: unable to dispatch zero length packet")
 
@@ -186,7 +201,7 @@ func (m *Mux) dispatch(buf []byte) error {
 	}
 
 	m.lock.Unlock()
-	_, err := endpoint.buffer.Write(buf, nil)
+	_, err := endpoint.buffer.Write(buf, attrs)
 
 	// Expected when bytes are received faster than the endpoint can process them (#2152, #2180)
 	if errors.Is(err, packetio.ErrFull) {

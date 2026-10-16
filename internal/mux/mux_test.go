@@ -28,7 +28,7 @@ func TestNoEndpoints(t *testing.T) {
 		BufferSize:    testPipeBufferSize,
 		LoggerFactory: logging.NewDefaultLoggerFactory(),
 	})
-	require.NoError(t, mux.dispatch(make([]byte, 1)))
+	require.NoError(t, mux.dispatch(make([]byte, 1), nil))
 	require.NoError(t, mux.Close())
 	require.NoError(t, ca.Close())
 }
@@ -230,6 +230,62 @@ func TestNonFatalRead(t *testing.T) {
 	require.NoError(t, ca.Close())
 }
 
+type attributeConn struct {
+	net.Conn
+	packets [][]byte
+	attrs   []packetio.Attributes
+}
+
+func (c *attributeConn) ReadWithAttributes(p []byte, attrs packetio.Attributes) (int, packetio.Attributes, error) {
+	if len(c.packets) == 0 {
+		return 0, attrs[:0], io.EOF
+	}
+	n := copy(p, c.packets[0])
+	attrs = append(attrs[:0], c.attrs[0]...)
+	c.packets, c.attrs = c.packets[1:], c.attrs[1:]
+
+	return n, attrs, nil
+}
+
+type testAttributeKey struct{}
+
+func TestEndpointReadWithAttributes(t *testing.T) {
+	lim := test.TimeOut(time.Second * 5)
+	defer lim.Stop()
+
+	ca, cb := net.Pipe()
+	require.NoError(t, cb.Close())
+
+	srtpPacket := []byte{128, 1, 2, 3, 4}
+	conn := &attributeConn{
+		Conn:    ca,
+		packets: [][]byte{srtpPacket, srtpPacket},
+		attrs: []packetio.Attributes{
+			{{Key: testAttributeKey{}, Value: uint8(1)}},
+			{{Key: testAttributeKey{}, Value: uint8(3)}},
+		},
+	}
+
+	mux := NewMux(Config{
+		Conn:          conn,
+		BufferSize:    testPipeBufferSize,
+		LoggerFactory: logging.NewDefaultLoggerFactory(),
+	})
+	e := mux.NewEndpoint(MatchSRTP)
+
+	buf := make([]byte, testPipeBufferSize)
+	for _, want := range []uint8{1, 3} {
+		n, attrs, err := e.ReadWithAttributes(buf, nil)
+		require.NoError(t, err)
+		require.Equal(t, srtpPacket, buf[:n])
+		require.Equal(t, want, attrs.Get(testAttributeKey{}))
+	}
+
+	<-mux.closedCh
+	require.NoError(t, mux.Close())
+	require.NoError(t, ca.Close())
+}
+
 // If a endpoint returns packetio.ErrFull it is a non-fatal error and shouldn't cause
 // the mux to be destroyed
 // pion/webrtc#2180
@@ -272,7 +328,7 @@ func BenchmarkDispatch(b *testing.B) {
 	b.StartTimer()
 
 	for i := 0; i < b.N; i++ {
-		err := mux.dispatch(buf)
+		err := mux.dispatch(buf, nil)
 		if err != nil {
 			b.Errorf("dispatch: %v", err)
 		}
@@ -292,14 +348,14 @@ func TestPendingQueue(t *testing.T) {
 	}
 
 	// Assert empty packets don't end up in queue
-	require.NoError(t, mux.dispatch([]byte{}))
+	require.NoError(t, mux.dispatch([]byte{}, nil))
 	require.Equal(t, len(mux.pendingPackets), 0)
 
 	// Test Happy Case
 	inBuffer := []byte{20, 1, 2, 3, 4}
 	outBuffer := make([]byte, len(inBuffer))
 
-	require.NoError(t, mux.dispatch(inBuffer))
+	require.NoError(t, mux.dispatch(inBuffer, nil))
 
 	endpoint := mux.NewEndpoint(MatchDTLS)
 	require.NotNil(t, endpoint)
@@ -311,7 +367,7 @@ func TestPendingQueue(t *testing.T) {
 
 	// Assert limit on pendingPackets
 	for i := 0; i <= 100; i++ {
-		require.NoError(t, mux.dispatch([]byte{64, 65, 66}))
+		require.NoError(t, mux.dispatch([]byte{64, 65, 66}, nil))
 	}
 	require.Equal(t, len(mux.pendingPackets), maxPendingPackets)
 }
