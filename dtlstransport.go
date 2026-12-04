@@ -383,16 +383,7 @@ func (t *DTLSTransport) Start(remoteParameters DTLSParameters) error {
 		return err
 	}
 
-	ctx := context.Background()
-	var cancel func()
-	if contextMaker := t.api.settingEngine.dtls.connectContextMaker; contextMaker != nil {
-		ctx, cancel = contextMaker()
-	}
-	if cancel != nil {
-		defer cancel()
-	}
-
-	return t.startPrepared(ctx, role, certificate, nil)
+	return t.startPrepared(nil, role, certificate, nil) //nolint:staticcheck // nil: the SettingEngine context
 }
 
 // StartContext starts DTLS transport negotiation with the parameters of the remote DTLS
@@ -427,16 +418,7 @@ func (t *DTLSTransport) startWithSPED(remoteParameters DTLSParameters, iceRole I
 		return err
 	}
 
-	ctx := context.Background()
-	var cancel func()
-	if contextMaker := t.api.settingEngine.dtls.connectContextMaker; contextMaker != nil {
-		ctx, cancel = contextMaker()
-	}
-	if cancel != nil {
-		defer cancel()
-	}
-
-	return t.startPrepared(ctx, role, certificate, startICE)
+	return t.startPrepared(nil, role, certificate, startICE) //nolint:staticcheck // nil: the SettingEngine context
 }
 
 // spedICEConnected sets the DTLS retransmission timer from the ICE round-trip
@@ -481,6 +463,18 @@ func (t *DTLSTransport) startPrepared( //nolint:cyclop
 	}
 	onClose := t.internalOnCloseHandler
 	t.lock.Unlock()
+
+	if ctx == nil {
+		// Start: the SettingEngine's connect context, made once Connecting is published.
+		ctx = context.Background()
+		if contextMaker := t.api.settingEngine.dtls.connectContextMaker; contextMaker != nil {
+			var cancel func()
+			ctx, cancel = contextMaker()
+			if cancel != nil {
+				defer cancel()
+			}
+		}
+	}
 
 	var notifyClose atomic.Bool
 	var closeHandler func()
