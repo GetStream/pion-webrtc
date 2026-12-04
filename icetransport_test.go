@@ -320,3 +320,26 @@ func TestICETransport_DispatchPacketPendingLimit(t *testing.T) {
 	}, nil)
 	assert.Equal(t, maxPendingTransportPackets, received)
 }
+
+// The ICE agent's SPED callback answers DTLS and names the remote address through
+// getConn, from inside the agent's task loop, while haveRemoteCredentialsChange (on
+// every renegotiation) and other methods hold the transport lock and wait for that
+// loop. getConn must not wait for the transport lock, or the two deadlock.
+func TestICETransport_GetConnDoesNotWaitForTheTransportLock(t *testing.T) {
+	transport := NewICETransport(nil, logging.NewDefaultLoggerFactory())
+	transport.lock.Lock()
+	defer transport.lock.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		_ = transport.getConn()
+		_ = transport.remoteAddr()
+		_, _ = transport.write([]byte{0})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		assert.Fail(t, "getConn waited for the transport lock")
+	}
+}

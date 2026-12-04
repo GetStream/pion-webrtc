@@ -45,6 +45,11 @@ type ICETransport struct {
 	state atomic.Value // ICETransportState
 
 	gatherer *ICEGatherer
+	// conn is guarded by connLock, not lock: the ICE agent's SPED callback reads it (to
+	// answer DTLS and to name the remote address) from inside the agent's task loop, while
+	// methods holding lock call into that same loop (haveRemoteCredentialsChange,
+	// setRemoteCredentials, AddRemoteCandidate, ...). Never call the agent with connLock held.
+	connLock sync.RWMutex
 	conn     net.Conn
 
 	packetLock     sync.Mutex
@@ -227,7 +232,9 @@ func (t *ICETransport) StartContext(
 		return errICETransportClosed
 	}
 
+	t.connLock.Lock()
 	t.conn = iceConn
+	t.connLock.Unlock()
 	t.readLoopDone = make(chan struct{})
 	go t.readLoop(iceConn, t.readLoopDone)
 
@@ -275,7 +282,7 @@ func (t *ICETransport) stop(shouldGracefullyClose bool) error {
 		t.ctxCancel()
 	}
 
-	conn := t.conn
+	conn := t.getConn()
 	readLoopDone := t.readLoopDone
 	gatherer := t.gatherer
 	t.lock.Unlock()
@@ -599,8 +606,8 @@ func (t *ICETransport) closeEndpoints() {
 }
 
 func (t *ICETransport) getConn() net.Conn {
-	t.lock.RLock()
-	defer t.lock.RUnlock()
+	t.connLock.RLock()
+	defer t.connLock.RUnlock()
 
 	return t.conn
 }
