@@ -34,3 +34,10 @@ require (
 	golang.org/x/sys v0.41.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
+
+// The GetStream WARP forks of pion's DTLS, ICE and SCTP, which this fork's WARP code needs.
+replace github.com/pion/dtls/v4 => github.com/GetStream/pion-dtls/v4 v4.0.2-warp.1
+
+replace github.com/pion/ice/v4 => github.com/GetStream/pion-ice/v4 v4.4.10-warp.1
+
+replace github.com/pion/sctp => github.com/GetStream/pion-sctp v1.12.2-warp.1
