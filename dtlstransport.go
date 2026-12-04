@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pion/dtls/v4"
+	dtlsElliptic "github.com/pion/dtls/v4/pkg/crypto/elliptic"
 	"github.com/pion/dtls/v4/pkg/crypto/fingerprint"
 	"github.com/pion/dtls/v4/pkg/protocol"
 	"github.com/pion/ice/v4"
@@ -645,6 +646,12 @@ func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Op
 			sharedOpts,
 			dtls.WithEllipticCurves(t.api.settingEngine.dtls.ellipticCurves...),
 		)
+	} else if t.api.settingEngine.dtls.maxVersion == protocol.Version1_3 {
+		// pion/dtls v4.0.2 clients default to X25519 first with one key share, and servers
+		// to X25519MLKEM768 first, which they then ask for with a HelloRetryRequest: a
+		// round trip between two pion peers with the default curves. Both ends use the
+		// server order, so a client sends X25519MLKEM768 and X25519 shares, as Chrome does.
+		sharedOpts = append(sharedOpts, dtls.WithEllipticCurves(defaultDTLS13EllipticCurves...))
 	}
 
 	if t.api.settingEngine.dtls.rootCAs != nil {
@@ -671,6 +678,12 @@ func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Op
 	sharedOpts = append(sharedOpts, dtls.WithMinVersion(minVersion), dtls.WithMaxVersion(maxVersion))
 
 	return sharedOpts
+}
+
+// defaultDTLS13EllipticCurves are the curves of both DTLS roles when DTLS 1.3 is enabled and
+// SetDTLSEllipticCurves is not used. DTLS 1.2 flights leave X25519MLKEM768 out.
+var defaultDTLS13EllipticCurves = []dtlsElliptic.Curve{ //nolint:gochecknoglobals
+	dtlsElliptic.X25519MLKEM768, dtlsElliptic.X25519, dtlsElliptic.P256, dtlsElliptic.P384,
 }
 
 // flightOptions returns the options for the MTU and the retransmission of flights.

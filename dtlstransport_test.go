@@ -415,7 +415,8 @@ func TestDTLSTransport_dtlsSharedOptions_IncludesOptionalOptions(t *testing.T) {
 			configure: func(se *SettingEngine) {
 				assert.NoError(t, se.SetDTLSVersionRange(protocol.Version1_2, protocol.Version1_3))
 			},
-			wantExtra: 2,
+			// The version options are always there; DTLS 1.3 adds the default curves.
+			wantExtra: 1,
 		},
 	}
 
