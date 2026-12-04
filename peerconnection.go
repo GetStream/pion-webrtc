@@ -796,6 +796,9 @@ func (pc *PeerConnection) CreateOffer(options *OfferOptions) (SessionDescription
 		if options != nil && options.ICETricklingSupported {
 			descr.WithICETrickleAdvertised()
 		}
+		if pc.api.settingEngine.sped.enabled {
+			addSPEDICEOptions(descr, spedICEOptionList)
+		}
 		if pc.api.settingEngine.renomination.enabled {
 			descr.WithICERenomination()
 		}
@@ -940,7 +943,11 @@ func (pc *PeerConnection) CreateAnswer(options *AnswerOptions) (SessionDescripti
 		return SessionDescription{}, &rtcerr.InvalidStateError{Err: ErrIncorrectSignalingState}
 	}
 
-	connectionRole := connectionRoleFromDtlsRole(pc.api.settingEngine.answeringDTLSRole)
+	var spedOptions []string
+	if pc.api.settingEngine.sped.enabled {
+		spedOptions = spedICEOptions(remoteDesc.parsed)
+	}
+	connectionRole := connectionRoleFromDtlsRole(pc.api.settingEngine.answeringRole(len(spedOptions) > 0))
 	if connectionRole == sdp.ConnectionRole(0) {
 		dtlsRole := dtlsRoleFromSDP(remoteDesc.parsed)
 		switch dtlsRole {
@@ -994,6 +1001,7 @@ func (pc *PeerConnection) CreateAnswer(options *AnswerOptions) (SessionDescripti
 	if options != nil && options.ICETricklingSupported {
 		descr.WithICETrickleAdvertised()
 	}
+	addSPEDICEOptions(descr, spedOptions)
 	if pc.api.settingEngine.renomination.enabled {
 		descr.WithICERenomination()
 	}
@@ -1286,7 +1294,9 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 		}
 	}
 
-	if dtlsRole := pc.api.settingEngine.answeringDTLSRole; desc.Type == SDPTypeOffer &&
+	// An offer with SPED is answered with the SPED answering role (SetAnsweringDTLSRoleWithSPED).
+	offerSPED := pc.api.settingEngine.sped.enabled && len(spedICEOptions(desc.parsed)) > 0
+	if dtlsRole := pc.api.settingEngine.answeringRole(offerSPED); desc.Type == SDPTypeOffer &&
 		!isRenegotiation && dtlsRole == dtlsRoleFromSDP(desc.parsed) {
 		return &rtcerr.InvalidAccessError{Err: errPeerConnRemoteOfferDTLSRoleConflict}
 	}
@@ -1483,11 +1493,15 @@ func (pc *PeerConnection) SetRemoteDescription(desc SessionDescription) error {
 		pc.configureRTPReceivers(false, &desc, currentTransceivers)
 	}
 
+	// Both descriptions carry a SPED ICE option: the answer echoes those of the offer.
+	sped := pc.api.settingEngine.sped.enabled && len(spedICEOptions(desc.parsed)) > 0
+
 	pc.ops.Enqueue(func() {
 		pc.startTransports(
 			iceRole,
 			dtlsRoleFromSDP(desc.parsed),
 			remoteIsLite,
+			sped,
 			iceDetails.Ufrag,
 			iceDetails.Password,
 			fingerprint,
@@ -3184,27 +3198,11 @@ func (pc *PeerConnection) GetStats() StatsReport {
 func (pc *PeerConnection) startTransports(
 	iceRole ICERole,
 	dtlsRole DTLSRole,
-	remoteIsLite bool,
+	remoteIsLite, sped bool,
 	remoteUfrag, remotePwd, fingerprint, fingerprintHash string,
 	localCryptexMode srtp.CryptexMode,
 	remoteCryptexMode srtp.CryptexMode,
 ) {
-	// Start the ice transport
-	err := pc.iceTransport.Start(
-		pc.iceGatherer,
-		ICEParameters{
-			UsernameFragment: remoteUfrag,
-			Password:         remotePwd,
-			ICELite:          remoteIsLite,
-		},
-		&iceRole,
-	)
-	if err != nil {
-		pc.log.Warnf("Failed to start manager: %s", err)
-
-		return
-	}
-
 	pc.dtlsTransport.internalOnCloseHandler = func() {
 		if pc.isClosed.Load() || pc.api.settingEngine.disableCloseByDTLS {
 			return
@@ -3221,11 +3219,33 @@ func (pc *PeerConnection) startTransports(
 	pc.dtlsTransport.setLocalCryptexMode(localCryptexMode)
 	pc.dtlsTransport.setRemoteCryptexMode(remoteCryptexMode)
 
-	// Start the dtls transport
-	err = pc.dtlsTransport.Start(DTLSParameters{
+	iceParameters := ICEParameters{
+		UsernameFragment: remoteUfrag,
+		Password:         remotePwd,
+		ICELite:          remoteIsLite,
+	}
+	dtlsParameters := DTLSParameters{
 		Role:         dtlsRole,
 		Fingerprints: []DTLSFingerprint{{Algorithm: fingerprintHash, Value: fingerprint}},
-	})
+	}
+
+	var err error
+	if sped {
+		// DTLS starts first, so that the connectivity checks carry its first flight.
+		err = pc.dtlsTransport.startWithSPED(dtlsParameters, iceRole, func() error {
+			return pc.iceTransport.Start(pc.iceGatherer, iceParameters, &iceRole)
+		})
+	} else {
+		// Start the ice transport
+		if err = pc.iceTransport.Start(pc.iceGatherer, iceParameters, &iceRole); err != nil {
+			pc.log.Warnf("Failed to start manager: %s", err)
+
+			return
+		}
+
+		// Start the dtls transport
+		err = pc.dtlsTransport.Start(dtlsParameters)
+	}
 	pc.updateConnectionState(pc.ICEConnectionState(), pc.dtlsTransport.State())
 	if err != nil {
 		pc.log.Warnf("Failed to start manager: %s", err)
@@ -3253,7 +3273,10 @@ func (pc *PeerConnection) startRTP(
 	if d := haveDataChannel(remoteDesc); d != nil {
 		// RFC 8843 Section 6 permits bundle-only media sections to use port zero.
 		if _, bundleOnly := d.Attribute("bundle-only"); d.MediaName.Port.Value != 0 || bundleOnly {
-			remoteSctpInit, _ := getSctpInit(d)
+			remoteSctpInit, err := getSctpInit(d)
+			if err != nil {
+				pc.log.Warnf("Ignoring remote sctp-init, using the SCTP handshake: %v", err)
+			}
 			pc.startSCTP(getMaxMessageSize(d), remoteSctpInit)
 		}
 	}
@@ -3447,7 +3470,8 @@ func (pc *PeerConnection) generateMatchedSDP(
 
 		if media.MediaName.Media == mediaSectionApplication {
 			init, _ := getSctpInit(media)
-			if init != nil && pc.api.settingEngine.sctp.enableSnap {
+			if init != nil && pc.api.settingEngine.sctp.enableSnap &&
+				sctpInitAllowed(pc.currentLocalDescription, pc.currentRemoteDescription) {
 				pc.sctpTransport.lock.Lock()
 				localSctpInit = pc.sctpTransport.GetSctpInit()
 				pc.sctpTransport.lock.Unlock()

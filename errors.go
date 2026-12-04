@@ -287,6 +287,7 @@ var (
 	errRTPTransceiverCodecUnsupported       = errors.New("unsupported codec type by this transceiver")
 
 	errSCTPTransportDTLS = errors.New("DTLS not established")
+	errSctpInitInvalid   = errors.New("invalid sctp-init")
 
 	errSDPZeroTransceivers                 = errors.New("addTransceiverSDP() called with 0 transceivers")
 	errSDPMediaSectionMediaDataChanInvalid = errors.New("invalid Media Section. Media + DataChannel both enabled")
@@ -295,6 +296,9 @@ var (
 	)
 
 	errSettingEngineSetAnsweringDTLSRole = errors.New("SetAnsweringDTLSRole must DTLSRoleClient or DTLSRoleServer")
+	errSettingEngineDTLSVersionRange     = errors.New(
+		"SetDTLSVersionRange needs DTLS 1.2 or 1.3 for both bounds and minVersion not above maxVersion",
+	)
 
 	errSignalingStateCannotRollback            = errors.New("can't rollback from stable state")
 	errSignalingStateProposedTransitionInvalid = errors.New("invalid proposed signaling state transition")
