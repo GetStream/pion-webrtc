@@ -45,19 +45,24 @@ type ICETransport struct {
 	state atomic.Value // ICETransportState
 
 	gatherer *ICEGatherer
-	// conn is guarded by connLock, not lock: the ICE agent's SPED callback reads it (to
-	// answer DTLS and to name the remote address) from inside the agent's task loop, while
-	// methods holding lock call into that same loop (haveRemoteCredentialsChange,
-	// setRemoteCredentials, AddRemoteCandidate, ...). Never call the agent with connLock held.
-	connLock sync.RWMutex
-	conn     net.Conn
+	// conn, readLoopDone, and connClosed are guarded by connLock, not lock:
+	// the ICE agent's SPED callback reads conn (to answer DTLS and to name the
+	// remote address) from inside the agent's task loop, while methods holding
+	// lock call into that same loop (haveRemoteCredentialsChange,
+	// setRemoteCredentials, AddRemoteCandidate, ...). StartContext also publishes
+	// conn and starts readLoop under connLock before reacquiring lock so a SPED
+	// handshake completing while another goroutine holds lock never sees a nil
+	// conn or delayed direct UDP reads. Never call the agent with connLock held.
+	connLock     sync.RWMutex
+	conn         net.Conn
+	readLoopDone chan struct{}
+	connClosed   bool
 
 	packetLock     sync.Mutex
 	dtlsHandler    func([]byte) error
 	dtlsOnClose    func()
 	endpoints      [2]*netconn.Conn
 	pendingPackets [][]byte
-	readLoopDone   chan struct{}
 
 	// spedAgent is the agent SPED is enabled on, or nil. See enableSPED.
 	spedAgent       atomic.Pointer[ice.Agent]
@@ -189,6 +194,7 @@ func (t *ICETransport) StartContext(
 	callerCtx := ctx
 	operationCtx, ctxCancel := context.WithCancel(callerCtx)
 	t.ctxCancel = ctxCancel
+	receiveMTU := t.gatherer.api.settingEngine.getReceiveMTU()
 
 	// Drop the lock here to allow ICE candidates to be
 	// added so that the agent can complete a connection
@@ -211,7 +217,28 @@ func (t *ICETransport) StartContext(
 		err = agent.AwaitConnect(operationCtx)
 	}
 
-	// Reacquire the lock to set the connection and start WebRTC packet dispatch.
+	// Publish conn and start readLoop under connLock before waiting on t.lock:
+	// StartAccept/StartDial has already started the ICE agent, so with SPED
+	// handleEmbeddedDTLS can complete DTLS while another goroutine holds t.lock
+	// (e.g. renegotiation or AddRemoteCandidate).
+	closedDuringStart := false
+	if err == nil {
+		t.connLock.Lock()
+		if t.connClosed {
+			closedDuringStart = true
+		} else {
+			t.conn = iceConn
+			t.readLoopDone = make(chan struct{})
+			go t.readLoop(iceConn, receiveMTU, t.readLoopDone)
+		}
+		t.connLock.Unlock()
+
+		if closedDuringStart {
+			_ = iceConn.Close()
+		}
+	}
+
+	// Reacquire the lock to finish startup or clean up on error.
 	t.lock.Lock()
 	if err != nil {
 		if ctxErr := callerCtx.Err(); ctxErr != nil {
@@ -228,15 +255,9 @@ func (t *ICETransport) StartContext(
 		return err
 	}
 
-	if t.State() == ICETransportStateClosed {
+	if closedDuringStart || t.State() == ICETransportStateClosed {
 		return errICETransportClosed
 	}
-
-	t.connLock.Lock()
-	t.conn = iceConn
-	t.connLock.Unlock()
-	t.readLoopDone = make(chan struct{})
-	go t.readLoop(iceConn, t.readLoopDone)
 
 	return nil
 }
@@ -282,8 +303,12 @@ func (t *ICETransport) stop(shouldGracefullyClose bool) error {
 		t.ctxCancel()
 	}
 
-	conn := t.getConn()
+	t.connLock.Lock()
+	t.connClosed = true
+	conn := t.conn
 	readLoopDone := t.readLoopDone
+	t.connLock.Unlock()
+
 	gatherer := t.gatherer
 	t.lock.Unlock()
 
@@ -503,10 +528,10 @@ func (t *ICETransport) removeEndpoint(endpoint *netconn.Conn) {
 	}
 }
 
-func (t *ICETransport) readLoop(conn net.Conn, done chan<- struct{}) {
+func (t *ICETransport) readLoop(conn net.Conn, receiveMTU uint, done chan<- struct{}) {
 	defer close(done)
 
-	buffer := make([]byte, t.gatherer.api.settingEngine.getReceiveMTU())
+	buffer := make([]byte, receiveMTU)
 	for {
 		n, err := conn.Read(buffer)
 		switch {
