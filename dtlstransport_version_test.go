@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
 	"github.com/pion/dtls/v4/pkg/protocol"
 	"github.com/pion/srtp/v3"
 	"github.com/pion/transport/v5/test"
@@ -169,6 +170,51 @@ func TestDTLSTransport_VersionNegotiation(t *testing.T) {
 				dtlsTransport.lock.RLock()
 				assert.Equal(t, srtp.ProtectionProfileAeadAes256Gcm, dtlsTransport.srtpProtectionProfile)
 				dtlsTransport.lock.RUnlock()
+			}
+		})
+	}
+}
+
+// TestDTLSTransport_DTLS13SupportsX25519MLKEM768 verifies that both client and
+// server roles still negotiate X25519MLKEM768 with default DTLS 1.3 curves
+// (which prefer X25519 first for single-datagram SPED flights).
+func TestDTLSTransport_DTLS13SupportsX25519MLKEM768(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		offerPQOnly       bool
+		answerPQOnly      bool
+		answeringDTLSRole DTLSRole
+	}{
+		{name: "DefaultClient_PQOnlyServer", answerPQOnly: true, answeringDTLSRole: DTLSRoleServer},
+		{name: "PQOnlyClient_DefaultServer", offerPQOnly: true, answeringDTLSRole: DTLSRoleServer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lim := test.TimeOut(30 * time.Second)
+			defer lim.Stop()
+
+			report := test.CheckRoutines(t)
+			defer report()
+
+			var offerSettings, answerSettings SettingEngine
+			if tc.offerPQOnly {
+				offerSettings.SetDTLSEllipticCurves(elliptic.X25519MLKEM768)
+			}
+			if tc.answerPQOnly {
+				answerSettings.SetDTLSEllipticCurves(elliptic.X25519MLKEM768)
+			}
+
+			offerPC, err := newDTLSVersionAPI(t, dtlsVersionPeerConfig{enable13: true}, offerSettings).NewPeerConnection(Configuration{})
+			require.NoError(t, err)
+			answerPC, err := newDTLSVersionAPI(t, dtlsVersionPeerConfig{enable13: true, answeringRole: tc.answeringDTLSRole}, answerSettings).NewPeerConnection(Configuration{})
+			require.NoError(t, err)
+			defer closePairNow(t, offerPC, answerPC)
+
+			exchangeMediaAndData(t, offerPC, answerPC)
+
+			for _, pc := range []*PeerConnection{offerPC, answerPC} {
+				version, ok := pc.SCTP().Transport().NegotiatedVersion()
+				assert.True(t, ok)
+				assert.Equal(t, protocol.Version1_3, version)
 			}
 		})
 	}

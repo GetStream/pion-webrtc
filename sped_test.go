@@ -35,12 +35,15 @@ type spedPeer struct {
 	// SetAnsweringDTLSRoleWithSPED; answerer only.
 	answeringRole, spedAnsweringRole DTLSRole
 	skipHelloVerify                  bool
-	// curves are passed to SetDTLSEllipticCurves. Without X25519MLKEM768 a
-	// DTLS 1.3 ClientHello fits in one datagram.
+	// curves are passed to SetDTLSEllipticCurves. Leading with X25519MLKEM768
+	// makes a DTLS 1.3 ClientHello span two datagrams; the default leads with
+	// X25519 so it fits in one.
 	curves []elliptic.Curve
 }
 
-var classicalCurves = []elliptic.Curve{elliptic.X25519, elliptic.P256} //nolint:gochecknoglobals
+var postQuantumCurves = []elliptic.Curve{ //nolint:gochecknoglobals
+	elliptic.X25519MLKEM768, elliptic.X25519, elliptic.P256, elliptic.P384,
+}
 
 // wirePacket is a UDP datagram the vnet router forwarded or dropped.
 type wirePacket struct {
@@ -630,8 +633,8 @@ func TestSPED_FlightsRideChecks(t *testing.T) {
 		serverHelloCheck int
 	}{
 		{name: "DTLS12"},
-		{name: "DTLS13", dtls13: true, curves: classicalCurves},
-		{name: "DTLS13_PostQuantum", dtls13: true, serverHelloCheck: 1},
+		{name: "DTLS13", dtls13: true},
+		{name: "DTLS13_PostQuantum", dtls13: true, curves: postQuantumCurves, serverHelloCheck: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lim := test.TimeOut(30 * time.Second)
@@ -706,15 +709,15 @@ func TestSPED_HandshakeRoundTrips(t *testing.T) {
 	}{
 		// The SFU's publisher PeerConnection: a lite answerer that is the DTLS server.
 		{name: "DTLS12_LiteServer", lite: true, want: 2},
-		{name: "DTLS13_LiteServer", dtls13: true, curves: classicalCurves, lite: true, want: 1},
-		// The post-quantum ClientHello takes two datagrams. The first rides the
+		{name: "DTLS13_LiteServer", dtls13: true, lite: true, want: 1},
+		// A post-quantum-first ClientHello takes two datagrams. The first rides the
 		// first check, the second goes out directly once the check is answered.
-		{name: "DTLS13_PostQuantum_LiteServer", dtls13: true, lite: true, want: 2},
+		{name: "DTLS13_PostQuantum_LiteServer", dtls13: true, curves: postQuantumCurves, lite: true, want: 2},
 		// Default roles: the full answerer is the DTLS client. Its ClientHello
 		// rides the response to the offerer's first check.
 		{name: "DTLS12_Full", want: 2},
-		{name: "DTLS13_Full", dtls13: true, curves: classicalCurves, want: 1},
-		{name: "DTLS13_PostQuantum_Full", dtls13: true, want: 1.5},
+		{name: "DTLS13_Full", dtls13: true, want: 1},
+		{name: "DTLS13_PostQuantum_Full", dtls13: true, curves: postQuantumCurves, want: 1.5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lim := test.TimeOut(60 * time.Second)
@@ -873,8 +876,8 @@ func TestSPED_LostClientHello(t *testing.T) {
 		datagrams int
 	}{
 		{name: "DTLS12", datagrams: 1},
-		{name: "DTLS13", dtls13: true, curves: classicalCurves, datagrams: 1},
-		{name: "DTLS13_PostQuantum", dtls13: true, datagrams: 2},
+		{name: "DTLS13", dtls13: true, datagrams: 1},
+		{name: "DTLS13_PostQuantum", dtls13: true, curves: postQuantumCurves, datagrams: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lim := test.TimeOut(30 * time.Second)
@@ -929,8 +932,8 @@ func TestSPED_LostFinalFlight(t *testing.T) {
 	defer lim.Stop()
 
 	pair := newSPEDPair(t, 20*time.Millisecond,
-		spedPeer{sped: true, dtls13: true, curves: classicalCurves},
-		spedPeer{sped: true, dtls13: true, curves: classicalCurves, lite: true, spedAnsweringRole: DTLSRoleServer},
+		spedPeer{sped: true, dtls13: true},
+		spedPeer{sped: true, dtls13: true, lite: true, spedAnsweringRole: DTLSRoleServer},
 	)
 	var mu sync.Mutex
 	seen := map[bool][][]byte{} // by whether the datagram was embedded
@@ -966,12 +969,12 @@ func TestSPED_LostFinalFlight(t *testing.T) {
 // do not change without SPED: the 900-byte MTU, and skipping the
 // HelloVerifyRequest and the DTLS 1.3 cookie HelloRetryRequest.
 func TestSPED_DTLSSettings(t *testing.T) {
-	handshake := func(t *testing.T, sped, dtls13 bool) []wirePacket {
+	handshake := func(t *testing.T, sped, dtls13 bool, curves []elliptic.Curve) []wirePacket {
 		t.Helper()
 
 		pair := newSPEDPair(t, 5*time.Millisecond,
-			spedPeer{sped: sped, dtls13: dtls13},
-			spedPeer{sped: sped, dtls13: dtls13, lite: true, answeringRole: DTLSRoleServer, spedAnsweringRole: DTLSRoleServer},
+			spedPeer{sped: sped, dtls13: dtls13, curves: curves},
+			spedPeer{sped: sped, dtls13: dtls13, curves: curves, lite: true, answeringRole: DTLSRoleServer, spedAnsweringRole: DTLSRoleServer},
 		)
 		pair.connect(t, nil, nil)
 		if sped {
@@ -992,9 +995,9 @@ func TestSPED_DTLSSettings(t *testing.T) {
 
 			return size
 		}
-		assert.LessOrEqual(t, largest(handshake(t, true, true)), ice.SPEDDTLSMTU)
+		assert.LessOrEqual(t, largest(handshake(t, true, true, postQuantumCurves)), ice.SPEDDTLSMTU)
 		// Without SPED the post-quantum ClientHello fills the default 1200-byte MTU.
-		assert.Greater(t, largest(handshake(t, false, true)), ice.SPEDDTLSMTU)
+		assert.Greater(t, largest(handshake(t, false, true, postQuantumCurves)), ice.SPEDDTLSMTU)
 	})
 
 	t.Run("HelloVerify", func(t *testing.T) {
@@ -1006,8 +1009,8 @@ func TestSPED_DTLSSettings(t *testing.T) {
 					return isDTLSHandshake(datagram, dtlsHelloVerifyRequest) || isHelloRetryRequest(datagram)
 				})
 			}
-			assert.False(t, cookieExchange(handshake(t, true, dtls13)), "cookie exchange with SPED, DTLS 1.3: %v", dtls13)
-			assert.True(t, cookieExchange(handshake(t, false, dtls13)), "no cookie exchange without SPED, DTLS 1.3: %v", dtls13)
+			assert.False(t, cookieExchange(handshake(t, true, dtls13, nil)), "cookie exchange with SPED, DTLS 1.3: %v", dtls13)
+			assert.True(t, cookieExchange(handshake(t, false, dtls13, nil)), "no cookie exchange without SPED, DTLS 1.3: %v", dtls13)
 		}
 	})
 }
