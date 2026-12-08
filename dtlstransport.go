@@ -21,13 +21,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/fingerprint"
+	"github.com/pion/dtls/v4"
+	dtlsElliptic "github.com/pion/dtls/v4/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v4/pkg/crypto/fingerprint"
+	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/srtp/v3"
-	"github.com/pion/webrtc/v4/internal/mux"
+	"github.com/pion/webrtc/v4/internal/detacheddtls"
+	"github.com/pion/webrtc/v4/internal/netconn"
 	"github.com/pion/webrtc/v4/internal/util"
 	"github.com/pion/webrtc/v4/pkg/rtcerr"
 )
@@ -39,28 +43,34 @@ import (
 type DTLSTransport struct {
 	lock sync.RWMutex
 
-	iceTransport          *ICETransport
-	certificates          []Certificate
-	remoteParameters      DTLSParameters
+	iceTransport     *ICETransport
+	certificates     []Certificate
+	remoteParameters DTLSParameters
+	// remoteCertificateLock guards remoteCertificate instead of lock: the DTLS
+	// handshake stores it while Stop may hold lock and wait for that handshake.
+	remoteCertificateLock sync.RWMutex
 	remoteCertificate     []byte
 	state                 DTLSTransportState
 	srtpProtectionProfile srtp.ProtectionProfile
 	localCryptexMode      srtp.CryptexMode // outbound (send) Cryptex mode
 	remoteCryptexMode     srtp.CryptexMode // inbound (receive) Cryptex mode
+	negotiatedVersion     atomic.Uint32    // protocol.Version, 0 until the handshake completes
+	sped                  bool             // the handshake runs with SPED (DTLS in STUN)
 
 	onStateChangeHandler   func(DTLSTransportState)
 	internalOnCloseHandler func()
 
-	conn *dtls.Conn
+	conn     *detacheddtls.Conn
+	dtlsConn *dtls.DetachedConn
 
 	srtpSession, srtcpSession   atomic.Value
-	srtpEndpoint, srtcpEndpoint *mux.Endpoint
+	srtpEndpoint, srtcpEndpoint *netconn.Conn
 	simulcastStreams            []simulcastStreamPair
 	srtpReady                   chan struct{}
 	srtpWanted                  bool // media was negotiated, guarded by lock
 	srtpCanStart                bool // DTLS is connected, guarded by lock
 
-	dtlsMatcher mux.MatchFunc
+	dtlsMatcher func([]byte) bool
 
 	api *API
 	log logging.LeveledLogger
@@ -104,7 +114,7 @@ func (api *API) NewDTLSTransport(transport *ICETransport, certificates []Certifi
 		iceTransport: transport,
 		api:          api,
 		state:        DTLSTransportStateNew,
-		dtlsMatcher:  mux.MatchDTLS,
+		dtlsMatcher:  matchDTLS,
 		srtpReady:    make(chan struct{}),
 		log:          api.settingEngine.LoggerFactory.NewLogger("DTLSTransport"),
 	}
@@ -213,11 +223,20 @@ func (t *DTLSTransport) GetLocalParameters() (DTLSParameters, error) {
 	}, nil
 }
 
+// NegotiatedVersion returns the DTLS version negotiated with the remote peer:
+// protocol.Version1_2 or protocol.Version1_3. It returns false until the
+// DTLS handshake has completed.
+func (t *DTLSTransport) NegotiatedVersion() (protocol.Version, bool) {
+	version := protocol.Version(t.negotiatedVersion.Load()) //nolint:gosec // G115, stored from a protocol.Version
+
+	return version, version != 0
+}
+
 // GetRemoteCertificate returns the certificate chain in use by the remote side
 // returns an empty list prior to selection of the remote certificate.
 func (t *DTLSTransport) GetRemoteCertificate() []byte {
-	t.lock.RLock()
-	defer t.lock.RUnlock()
+	t.remoteCertificateLock.RLock()
+	defer t.remoteCertificateLock.RUnlock()
 
 	return t.remoteCertificate
 }
@@ -284,7 +303,7 @@ func (t *DTLSTransport) startSRTP() error { //nolint:cyclop
 		)
 	}
 
-	connState, ok := t.conn.ConnectionState()
+	connState, ok := t.dtlsConn.ConnectionState()
 	if !ok {
 		// nolint
 		return fmt.Errorf("%w: Failed to get DTLS ConnectionState", errDtlsKeyExtractionFailed)
@@ -342,7 +361,7 @@ func (t *DTLSTransport) role() DTLSRole {
 	}
 
 	// If SettingEngine has an explicit role
-	switch t.api.settingEngine.answeringDTLSRole {
+	switch t.api.settingEngine.answeringRole(t.sped) {
 	case DTLSRoleServer:
 		return DTLSRoleServer
 	case DTLSRoleClient:
@@ -360,24 +379,81 @@ func (t *DTLSTransport) role() DTLSRole {
 
 // Start DTLS transport negotiation with the parameters of the remote DTLS transport.
 func (t *DTLSTransport) Start(remoteParameters DTLSParameters) error {
-	return t.start(remoteParameters, t.handshakeDTLS)
+	role, certificate, err := t.prepareStart(remoteParameters)
+	if err != nil {
+		return err
+	}
+
+	return t.startPrepared(nil, role, certificate, nil) //nolint:staticcheck // nil: the SettingEngine context
 }
 
 // StartContext starts DTLS transport negotiation with the parameters of the remote DTLS
 // transport. If the context is canceled before the DTLS handshake is complete, the handshake
 // is interrupted and an error is returned.
 func (t *DTLSTransport) StartContext(ctx context.Context, remoteParameters DTLSParameters) error {
-	return t.start(remoteParameters, func(dtlsConn *dtls.Conn) error {
-		return dtlsConn.HandshakeContext(ctx)
-	})
-}
-
-func (t *DTLSTransport) start(remoteParameters DTLSParameters, handshake func(*dtls.Conn) error) error {
 	role, certificate, err := t.prepareStart(remoteParameters)
 	if err != nil {
 		return err
 	}
 
+	return t.startPrepared(ctx, role, certificate, nil)
+}
+
+// startWithSPED starts DTLS with SPED (DTLS in STUN), before the ICE transport:
+// it arms SPED on the ICE agent, starts DTLS so that a DTLS client's first
+// flight is queued for the first connectivity check, runs startICE, which
+// must start the ICE transport with iceRole, and waits for the handshake.
+func (t *DTLSTransport) startWithSPED(remoteParameters DTLSParameters, iceRole ICERole, startICE func() error) error {
+	if err := t.ensureICEConn(); err != nil {
+		return err
+	}
+	if err := t.iceTransport.enableSPED(iceRole, t.spedICEConnected); err != nil {
+		return err
+	}
+	t.lock.Lock()
+	t.sped = true
+	t.lock.Unlock()
+
+	role, certificate, err := t.prepareStart(remoteParameters)
+	if err != nil {
+		return err
+	}
+
+	return t.startPrepared(nil, role, certificate, startICE) //nolint:staticcheck // nil: the SettingEngine context
+}
+
+// spedICEConnected sets the DTLS retransmission timer from the ICE round-trip
+// time when ICE first connects, as libwebrtc's UpdateHandshakeTimeout does.
+// Until then SPED keeps DTLS retransmissions off.
+func (t *DTLSTransport) spedICEConnected() {
+	rtt, ok := t.iceTransport.selectedPairRTT()
+	if !ok {
+		rtt = spedDefaultRTT
+	}
+	interval := min(max(2*rtt, spedMinRetransmitInterval), spedMaxRetransmitInterval)
+
+	t.lock.RLock()
+	dtlsConn := t.dtlsConn
+	isClient := t.role() == DTLSRoleClient
+	t.lock.RUnlock()
+	if dtlsConn == nil {
+		return
+	}
+	if isClient && t.iceTransport.SPEDState() == ice.SPEDStateOff {
+		// The peer does not use SPED, so the pending flight is only sent now.
+		interval = interval * 133 / 100
+	}
+	if err := dtlsConn.SetRetransmitInterval(interval); err != nil {
+		t.log.Warnf("Failed to set the DTLS retransmission interval: %v", err)
+	}
+}
+
+func (t *DTLSTransport) startPrepared( //nolint:cyclop
+	ctx context.Context,
+	role DTLSRole,
+	certificate tls.Certificate,
+	startICE func() error,
+) error {
 	t.onStateChange(DTLSTransportStateConnecting)
 
 	t.lock.Lock()
@@ -386,16 +462,28 @@ func (t *DTLSTransport) start(remoteParameters DTLSParameters, handshake func(*d
 
 		return io.ErrClosedPipe
 	}
-	dtlsEndpoint := t.iceTransport.newEndpoint(mux.MatchDTLS)
 	onClose := t.internalOnCloseHandler
 	t.lock.Unlock()
 
+	if ctx == nil {
+		// Start: the SettingEngine's connect context, made once Connecting is published.
+		ctx = context.Background()
+		if contextMaker := t.api.settingEngine.dtls.connectContextMaker; contextMaker != nil {
+			var cancel func()
+			ctx, cancel = contextMaker()
+			if cancel != nil {
+				defer cancel()
+			}
+		}
+	}
+
 	var notifyClose atomic.Bool
+	var closeHandler func()
 	if onClose != nil {
 		startDone := make(chan struct{})
 		defer close(startDone)
 		notifyClose.Store(true)
-		dtlsEndpoint.SetOnClose(func() {
+		closeHandler = func() {
 			if notifyClose.Load() {
 				go func() {
 					// Publish the final startup state before closing the PeerConnection.
@@ -403,29 +491,89 @@ func (t *DTLSTransport) start(remoteParameters DTLSParameters, handshake func(*d
 					onClose()
 				}()
 			}
-		})
+		}
 	}
 
 	sharedOpts := t.dtlsSharedOptions(certificate)
 
-	dtlsConn, err := t.connectDTLS(dtlsEndpoint, role, sharedOpts)
+	dtlsConn, err := t.connectDTLS(role, sharedOpts)
 	if err != nil {
-		notifyClose.Store(false)
-		_ = dtlsEndpoint.Close()
-
 		return t.failStart(err)
 	}
 
-	if err = handshake(dtlsConn); err != nil {
+	var conn *detacheddtls.Conn
+	config := detacheddtls.Config{
+		DTLSConn:      dtlsConn,
+		WriteDatagram: t.iceTransport.write,
+		SetDatagramHandler: func(handler func([]byte) error) {
+			if handler == nil {
+				t.iceTransport.setDTLSHandler(nil, nil)
+
+				return
+			}
+			t.iceTransport.setDTLSHandler(func(packet []byte) error {
+				if t.dtlsMatcher(packet) {
+					return handler(packet)
+				}
+
+				return nil
+			}, func() {
+				// The ICE transport is gone, so there is nowhere to flush a close_notify to.
+				_ = conn.CloseTransport()
+			})
+		},
+		NetConn: netconn.Config{
+			LocalAddr:        t.iceTransport.localAddr,
+			RemoteAddr:       t.iceTransport.remoteAddr,
+			SetWriteDeadline: t.iceTransport.setWriteDeadline,
+		},
+		OnClose: closeHandler,
+	}
+	spedAgent := t.iceTransport.spedAgent.Load()
+	if t.sped {
+		config.WriteDatagram = t.iceTransport.writeDTLS
+		config.WriteFlight = t.iceTransport.writeDTLSFlight
+		config.OnHandshakeDone = spedAgent.SetDTLSHandshakeComplete
+		config.OnApplicationData = spedAgent.ApplicationDataReceived
+	}
+	conn = detacheddtls.New(config)
+	t.lock.Lock()
+	if t.state != DTLSTransportStateConnecting {
+		state := t.state
+		t.lock.Unlock()
 		notifyClose.Store(false)
-		_ = dtlsConn.Close()
+		_ = conn.Close()
+
+		return &rtcerr.InvalidStateError{Err: fmt.Errorf("%w: %s", errInvalidDTLSStart, state)}
+	}
+	t.dtlsConn = dtlsConn
+	t.conn = conn
+	t.lock.Unlock()
+
+	if err = conn.Start(ctx); err == nil && startICE != nil {
+		if err = startICE(); err != nil {
+			notifyClose.Store(false)
+		}
+	}
+	if err == nil {
+		err = conn.Handshake()
+	}
+	if err != nil {
+		if t.sped {
+			spedAgent.SetDTLSFailed()
+		}
+		// A failed handshake closes the connection like a remote close would. The close
+		// handler runs once the failed state is published.
+		_ = conn.Close()
+		t.clearConn(conn)
 
 		return t.failStart(err)
 	}
 
 	if err = t.completeStart(dtlsConn); err != nil {
 		notifyClose.Store(false)
-		_ = dtlsConn.Close()
+		_ = conn.Close()
+		t.clearConn(conn)
 
 		return err
 	}
@@ -447,8 +595,8 @@ func (t *DTLSTransport) prepareStart(remoteParameters DTLSParameters) (DTLSRole,
 		}
 	}
 
-	t.srtpEndpoint = t.iceTransport.newEndpoint(mux.MatchSRTP)
-	t.srtcpEndpoint = t.iceTransport.newEndpoint(mux.MatchSRTCP)
+	t.srtpEndpoint = t.iceTransport.newEndpoint(iceEndpointSRTP)
+	t.srtcpEndpoint = t.iceTransport.newEndpoint(iceEndpointSRTCP)
 	t.remoteParameters = remoteParameters
 
 	cert := t.certificates[0]
@@ -477,12 +625,7 @@ func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Op
 		)
 	}
 
-	if t.api.settingEngine.dtls.retransmissionInterval > 0 {
-		sharedOpts = append(
-			sharedOpts,
-			dtls.WithFlightInterval(t.api.settingEngine.dtls.retransmissionInterval),
-		)
-	}
+	sharedOpts = append(sharedOpts, t.flightOptions()...)
 
 	if t.api.settingEngine.replayProtection.DTLS != nil {
 		sharedOpts = append(
@@ -503,6 +646,13 @@ func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Op
 			sharedOpts,
 			dtls.WithEllipticCurves(t.api.settingEngine.dtls.ellipticCurves...),
 		)
+	} else if t.api.settingEngine.dtls.maxVersion == protocol.Version1_3 {
+		// pion/dtls v4.0.2 clients default to X25519 first with one key share, while servers
+		// default to X25519MLKEM768 first and send a HelloRetryRequest (+1 RTT) against that
+		// client. Both roles prefer X25519 while keeping X25519MLKEM768 supported, so SPED
+		// ClientHello/ServerHello flights stay single-datagram and two pion peers connect
+		// without a HelloRetryRequest.
+		sharedOpts = append(sharedOpts, dtls.WithEllipticCurves(defaultDTLS13EllipticCurves...))
 	}
 
 	if t.api.settingEngine.dtls.rootCAs != nil {
@@ -520,7 +670,39 @@ func (t *DTLSTransport) dtlsSharedOptions(certificate tls.Certificate) []dtls.Op
 		)
 	}
 
+	// pion/dtls v4 offers DTLS 1.2 to 1.3 by default; WebRTC keeps DTLS 1.2 unless
+	// SetDTLSVersionRange says otherwise.
+	minVersion, maxVersion := protocol.Version1_2, protocol.Version1_2
+	if t.api.settingEngine.dtls.minVersion != 0 {
+		minVersion, maxVersion = t.api.settingEngine.dtls.minVersion, t.api.settingEngine.dtls.maxVersion
+	}
+	sharedOpts = append(sharedOpts, dtls.WithMinVersion(minVersion), dtls.WithMaxVersion(maxVersion))
+
 	return sharedOpts
+}
+
+// defaultDTLS13EllipticCurves are the curves of both DTLS roles when DTLS 1.3 is enabled and
+// SetDTLSEllipticCurves is not used. Prefer X25519 so SPED flights fit in one datagram while
+// still supporting X25519MLKEM768. DTLS 1.2 flights leave X25519MLKEM768 out.
+var defaultDTLS13EllipticCurves = []dtlsElliptic.Curve{ //nolint:gochecknoglobals
+	dtlsElliptic.X25519, dtlsElliptic.X25519MLKEM768, dtlsElliptic.P256, dtlsElliptic.P384,
+}
+
+// flightOptions returns the options for the MTU and the retransmission of flights.
+func (t *DTLSTransport) flightOptions() []dtls.Option {
+	if t.sped {
+		// Flights ride the connectivity checks, which retransmit them; the timer is
+		// set from the ICE round-trip time once ICE connects (spedICEConnected).
+		return []dtls.Option{
+			dtls.WithFlightInterval(spedDisabledRetransmitInterval),
+			dtls.WithMTU(spedDTLSMTU),
+		}
+	}
+	if t.api.settingEngine.dtls.retransmissionInterval > 0 {
+		return []dtls.Option{dtls.WithFlightInterval(t.api.settingEngine.dtls.retransmissionInterval)}
+	}
+
+	return nil
 }
 
 func (t *DTLSTransport) srtpProtectionProfiles() []dtls.SRTPProtectionProfile {
@@ -537,15 +719,16 @@ func (t *DTLSTransport) verifyPeerCertificateFunc() func([][]byte, [][]*x509.Cer
 			return errNoRemoteCertificate
 		}
 
-		t.lock.Lock()
-		defer t.lock.Unlock()
+		t.remoteCertificateLock.Lock()
 		t.remoteCertificate = rawCerts[0]
+		t.remoteCertificateLock.Unlock()
 
 		if t.api.settingEngine.disableCertificateFingerprintVerification {
 			return nil
 		}
 
-		parsedRemoteCert, err := x509.ParseCertificate(t.remoteCertificate)
+		// remoteParameters is set by Start before the handshake begins.
+		parsedRemoteCert, err := x509.ParseCertificate(rawCerts[0])
 		if err != nil {
 			return err
 		}
@@ -555,27 +738,23 @@ func (t *DTLSTransport) verifyPeerCertificateFunc() func([][]byte, [][]*x509.Cer
 }
 
 func (t *DTLSTransport) connectDTLS(
-	dtlsEndpoint *mux.Endpoint,
 	role DTLSRole,
 	sharedOpts []dtls.Option,
-) (*dtls.Conn, error) {
+) (*dtls.DetachedConn, error) {
+	remoteAddr := t.iceTransport.remoteAddr()
+	if remoteAddr == nil {
+		// With SPED, DTLS starts before ICE has selected a pair.
+		remoteAddr = spedRemoteAddr{}
+	}
 	if role == DTLSRoleClient {
 		clientOpts := t.toDTLSClientOptions(sharedOpts)
 
-		return dtls.ClientWithOptions(
-			dtlsEndpoint,
-			dtlsEndpoint.RemoteAddr(),
-			clientOpts...,
-		)
+		return dtls.DetachedClient(remoteAddr, clientOpts...)
 	}
 
 	serverOpts := t.toDTLSServerOptions(sharedOpts)
 
-	return dtls.ServerWithOptions(
-		dtlsEndpoint,
-		dtlsEndpoint.RemoteAddr(),
-		serverOpts...,
-	)
+	return dtls.DetachedServer(remoteAddr, serverOpts...)
 }
 
 func (t *DTLSTransport) toDTLSServerOptions(sharedOpts []dtls.Option) []dtls.ServerOption {
@@ -592,7 +771,8 @@ func (t *DTLSTransport) toDTLSServerOptions(sharedOpts []dtls.Option) []dtls.Ser
 	serverOpts = append(serverOpts,
 		dtls.WithClientAuth(clientAuth),
 		dtls.WithClientCAs(t.api.settingEngine.dtls.clientCAs),
-		dtls.WithInsecureSkipVerifyHello(t.api.settingEngine.dtls.insecureSkipHelloVerify),
+		// With SPED, DTLS only arrives through ICE, whose checks prove the peer's address.
+		dtls.WithInsecureSkipVerifyHello(t.api.settingEngine.dtls.insecureSkipHelloVerify || t.sped),
 	)
 
 	if t.api.settingEngine.dtls.serverHelloMessageHook != nil {
@@ -628,20 +808,7 @@ func (t *DTLSTransport) toDTLSClientOptions(sharedOpts []dtls.Option) []dtls.Cli
 	return clientOpts
 }
 
-func (t *DTLSTransport) handshakeDTLS(dtlsConn *dtls.Conn) error {
-	if t.api.settingEngine.dtls.connectContextMaker == nil {
-		return dtlsConn.Handshake()
-	}
-
-	handshakeCtx, cancel := t.api.settingEngine.dtls.connectContextMaker()
-	if cancel != nil {
-		defer cancel()
-	}
-
-	return dtlsConn.HandshakeContext(handshakeCtx)
-}
-
-func (t *DTLSTransport) completeStart(dtlsConn *dtls.Conn) error {
+func (t *DTLSTransport) completeStart(dtlsConn *dtls.DetachedConn) error {
 	srtpProtectionProfile, err := srtpProtectionProfileFromDTLSConn(dtlsConn)
 
 	t.lock.Lock()
@@ -650,7 +817,10 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.Conn) error {
 
 		return io.ErrClosedPipe
 	}
-	if err == nil && len(t.remoteCertificate) == 0 {
+	t.remoteCertificateLock.RLock()
+	noRemoteCertificate := len(t.remoteCertificate) == 0
+	t.remoteCertificateLock.RUnlock()
+	if err == nil && noRemoteCertificate {
 		err = errNoRemoteCertificate
 	}
 	if err != nil {
@@ -662,7 +832,9 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.Conn) error {
 	}
 
 	t.srtpProtectionProfile = srtpProtectionProfile
-	t.conn = dtlsConn
+	if connState, ok := dtlsConn.ConnectionState(); ok {
+		t.negotiatedVersion.Store(uint32(connState.NegotiatedVersion()))
+	}
 	t.state = DTLSTransportStateConnected
 
 	// SRTP starts once media is negotiated, so data-only connections have no SRTP sessions.
@@ -675,6 +847,15 @@ func (t *DTLSTransport) completeStart(dtlsConn *dtls.Conn) error {
 	t.onStateChange(DTLSTransportStateConnected)
 
 	return err
+}
+
+func (t *DTLSTransport) clearConn(conn *detacheddtls.Conn) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	if t.conn == conn {
+		t.conn = nil
+		t.dtlsConn = nil
+	}
 }
 
 func (t *DTLSTransport) failStart(err error) error {
@@ -691,7 +872,7 @@ func (t *DTLSTransport) failStart(err error) error {
 	return err
 }
 
-func srtpProtectionProfileFromDTLSConn(dtlsConn *dtls.Conn) (srtp.ProtectionProfile, error) {
+func srtpProtectionProfileFromDTLSConn(dtlsConn *dtls.DetachedConn) (srtp.ProtectionProfile, error) {
 	srtpProfile, ok := dtlsConn.SelectedSRTPProtectionProfile()
 	if !ok {
 		return 0, ErrNoSRTPProtectionProfile
@@ -931,12 +1112,11 @@ func (t *DTLSTransport) collectStats(collector *statsReportCollector) {
 
 	t.lock.RLock()
 	stats.DTLSState = t.state
-	if t.conn != nil {
-		// Pion WebRTC@v4 only negotiates DTLS 1.2.
-		stats.TLSVersion = "FEFD"
+	if t.conn != nil && t.dtlsConn != nil {
 		stats.SRTPCipher = t.srtpProtectionProfile.String()
-		if state, ok := t.conn.ConnectionState(); ok {
-			stats.DTLSCipher = dtls.CipherSuiteName(state.CipherSuiteID)
+		if state, ok := t.dtlsConn.ConnectionState(); ok {
+			stats.TLSVersion = fmt.Sprintf("%04X", uint16(state.NegotiatedVersion()))
+			stats.DTLSCipher = state.CipherSuiteID.String()
 		}
 	}
 	t.lock.RUnlock()

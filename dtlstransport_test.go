@@ -8,23 +8,27 @@ package webrtc
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
 	"net"
-	"reflect"
 	"regexp"
 	"testing"
 	"time"
 
-	"github.com/pion/dtls/v3"
-	dtlsElliptic "github.com/pion/dtls/v3/pkg/crypto/elliptic"
-	"github.com/pion/dtls/v3/pkg/protocol/handshake"
+	"github.com/pion/dtls/v4"
+	dtlsCipherSuite "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
+	dtlsElliptic "github.com/pion/dtls/v4/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/srtp/v3"
 	"github.com/pion/transport/v5/test"
-	"github.com/pion/webrtc/v4/internal/mux"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // An invalid fingerprint MUST cause DTLSTransport to go to failed state.
@@ -181,27 +185,7 @@ func (c *errConn) SetDeadline(time.Time) error      { return nil }
 func (c *errConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *errConn) SetWriteDeadline(time.Time) error { return nil }
 
-type failingPacketConn struct {
-	localAddr net.Addr
-	readErr   error
-	writeErr  error
-}
-
 var errTestWriteFailed = errors.New("write failed")
-
-func (c *failingPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
-	return 0, c.localAddr, c.readErr
-}
-
-func (c *failingPacketConn) WriteTo([]byte, net.Addr) (int, error) {
-	return 0, c.writeErr
-}
-
-func (c *failingPacketConn) Close() error                     { return nil }
-func (c *failingPacketConn) LocalAddr() net.Addr              { return c.localAddr }
-func (c *failingPacketConn) SetDeadline(time.Time) error      { return nil }
-func (c *failingPacketConn) SetReadDeadline(time.Time) error  { return nil }
-func (c *failingPacketConn) SetWriteDeadline(time.Time) error { return nil }
 
 func TestDTLSTransport_Start_ErrICEConnectionNotStarted(t *testing.T) {
 	api := NewAPI()
@@ -251,8 +235,8 @@ func TestDTLSTransport_Start_UsesConnectContextMaker(t *testing.T) {
 	}
 
 	iceTransport := NewICETransport(nil, loggerFactory)
-	iceTransport.mux = mux.NewMux(mux.Config{Conn: conn, BufferSize: 1500, LoggerFactory: loggerFactory})
-	defer func() { _ = iceTransport.mux.Close() }()
+	iceTransport.conn = conn
+	defer func() { _ = conn.Close() }()
 
 	transport, err := api.NewDTLSTransport(iceTransport, nil)
 	assert.NoError(t, err)
@@ -283,21 +267,22 @@ func TestDTLSTransport_Start_ConnectErrorFailsTransport(t *testing.T) {
 	defer func() { _ = remoteConn.Close() }()
 
 	iceTransport := NewICETransport(nil, loggerFactory)
-	iceTransport.mux = mux.NewMux(mux.Config{Conn: localConn, BufferSize: 1500, LoggerFactory: loggerFactory})
-	defer func() { _ = iceTransport.mux.Close() }()
+	iceTransport.conn = localConn
+	defer func() { _ = localConn.Close() }()
 
 	transport, err := api.NewDTLSTransport(iceTransport, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, DTLSTransportStateNew, transport.State())
 
-	transport.api.settingEngine.dtls.cipherSuites = []dtls.CipherSuiteID{}
+	transport.api.settingEngine.dtls.cipherSuites = []dtlsCipherSuite.ID{}
 
 	err = transport.Start(DTLSParameters{Role: DTLSRoleServer})
 	assert.Error(t, err)
 	assert.Equal(t, DTLSTransportStateFailed, transport.State())
 	assert.Nil(t, transport.conn)
 
-	assert.Equal(t, 2, reflect.ValueOf(iceTransport.mux).Elem().FieldByName("endpoints").Len())
+	assert.NotNil(t, iceTransport.endpoints[iceEndpointSRTP])
+	assert.NotNil(t, iceTransport.endpoints[iceEndpointSRTCP])
 }
 
 func TestDTLSTransport_Start_HandshakeErrorFailsTransport(t *testing.T) {
@@ -318,8 +303,8 @@ func TestDTLSTransport_Start_HandshakeErrorFailsTransport(t *testing.T) {
 	}
 
 	iceTransport := NewICETransport(nil, loggerFactory)
-	iceTransport.mux = mux.NewMux(mux.Config{Conn: conn, BufferSize: 1500, LoggerFactory: loggerFactory})
-	defer func() { _ = iceTransport.mux.Close() }()
+	iceTransport.conn = conn
+	defer func() { _ = conn.Close() }()
 
 	transport, err := api.NewDTLSTransport(iceTransport, nil)
 	assert.NoError(t, err)
@@ -330,7 +315,8 @@ func TestDTLSTransport_Start_HandshakeErrorFailsTransport(t *testing.T) {
 	assert.Equal(t, DTLSTransportStateFailed, transport.State())
 	assert.Nil(t, transport.conn)
 
-	assert.Equal(t, 2, reflect.ValueOf(iceTransport.mux).Elem().FieldByName("endpoints").Len())
+	assert.NotNil(t, iceTransport.endpoints[iceEndpointSRTP])
+	assert.NotNil(t, iceTransport.endpoints[iceEndpointSRTCP])
 }
 
 func TestDTLSTransport_dtlsSharedOptions_IncludesOptionalOptions(t *testing.T) {
@@ -346,7 +332,7 @@ func TestDTLSTransport_dtlsSharedOptions_IncludesOptionalOptions(t *testing.T) {
 		{
 			name: "CustomCipherSuites",
 			configure: func(se *SettingEngine) {
-				se.dtls.customCipherSuites = func() []dtls.CipherSuite {
+				se.dtls.customCipherSuites = func() []dtlsCipherSuite.Suite {
 					return nil
 				}
 			},
@@ -370,8 +356,8 @@ func TestDTLSTransport_dtlsSharedOptions_IncludesOptionalOptions(t *testing.T) {
 		{
 			name: "CipherSuites",
 			configure: func(se *SettingEngine) {
-				se.dtls.cipherSuites = []dtls.CipherSuiteID{
-					dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				se.dtls.cipherSuites = []dtlsCipherSuite.ID{
+					dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 				}
 			},
 			wantExtra: 1,
@@ -400,7 +386,7 @@ func TestDTLSTransport_dtlsSharedOptions_IncludesOptionalOptions(t *testing.T) {
 		{
 			name: "AllOptional",
 			configure: func(se *SettingEngine) {
-				se.dtls.customCipherSuites = func() []dtls.CipherSuite {
+				se.dtls.customCipherSuites = func() []dtlsCipherSuite.Suite {
 					return nil
 				}
 				se.dtls.retransmissionInterval = time.Second
@@ -408,8 +394,8 @@ func TestDTLSTransport_dtlsSharedOptions_IncludesOptionalOptions(t *testing.T) {
 				window := uint(1)
 				se.replayProtection.DTLS = &window
 
-				se.dtls.cipherSuites = []dtls.CipherSuiteID{
-					dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				se.dtls.cipherSuites = []dtlsCipherSuite.ID{
+					dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
 				}
 				se.dtls.ellipticCurves = []dtlsElliptic.Curve{dtlsElliptic.P256}
 				se.dtls.rootCAs = x509.NewCertPool()
@@ -422,6 +408,14 @@ func TestDTLSTransport_dtlsSharedOptions_IncludesOptionalOptions(t *testing.T) {
 			configure: func(se *SettingEngine) {
 				se.dtls.supportedProtocols = []string{"webrtc", "c-webrtc"}
 			},
+			wantExtra: 1,
+		},
+		{
+			name: "VersionRange",
+			configure: func(se *SettingEngine) {
+				assert.NoError(t, se.SetDTLSVersionRange(protocol.Version1_2, protocol.Version1_3))
+			},
+			// The version options are always there; DTLS 1.3 adds the default curves.
 			wantExtra: 1,
 		},
 	}
@@ -496,8 +490,8 @@ func TestDTLSTransport_toDTLSServerOptions_IncludesOptionalOptions(t *testing.T)
 		{
 			name: "CertificateRequestMessageHook",
 			configure: func(se *SettingEngine) {
-				se.dtls.certificateRequestMessageHook = func(m handshake.MessageCertificateRequest) handshake.Message {
-					return &m
+				se.dtls.certificateRequestMessageHook = func(m handshake.Message) handshake.Message {
+					return m
 				}
 			},
 			wantExtra: 1,
@@ -508,8 +502,8 @@ func TestDTLSTransport_toDTLSServerOptions_IncludesOptionalOptions(t *testing.T)
 				se.dtls.serverHelloMessageHook = func(m handshake.MessageServerHello) handshake.Message {
 					return &m
 				}
-				se.dtls.certificateRequestMessageHook = func(m handshake.MessageCertificateRequest) handshake.Message {
-					return &m
+				se.dtls.certificateRequestMessageHook = func(m handshake.Message) handshake.Message {
+					return m
 				}
 			},
 			wantExtra: 2,
@@ -526,42 +520,6 @@ func TestDTLSTransport_toDTLSServerOptions_IncludesOptionalOptions(t *testing.T)
 			assert.Len(t, opts, baseCount+tc.wantExtra)
 		})
 	}
-}
-
-func TestDTLSTransport_handshakeDTLS_DeferredCancel(t *testing.T) {
-	lim := test.TimeOut(time.Second)
-	defer lim.Stop()
-
-	api := NewAPI()
-	transport := &DTLSTransport{api: api}
-
-	connectContextMakerCalled := false
-	cancelCalled := false
-	api.settingEngine.dtls.connectContextMaker = func() (context.Context, func()) {
-		connectContextMakerCalled = true
-
-		ctx, cancel := context.WithCancel(context.Background())
-
-		return ctx, func() {
-			cancelCalled = true
-			cancel()
-		}
-	}
-
-	packetConn := &failingPacketConn{
-		localAddr: &net.UDPAddr{IP: net.IPv4zero, Port: 1},
-		readErr:   io.EOF,
-		writeErr:  errTestWriteFailed,
-	}
-
-	dtlsConn, err := dtls.ClientWithOptions(packetConn, &net.UDPAddr{IP: net.IPv4zero, Port: 2})
-	assert.NoError(t, err)
-	defer func() { _ = dtlsConn.Close() }()
-
-	err = transport.handshakeDTLS(dtlsConn)
-	assert.Error(t, err)
-	assert.True(t, connectContextMakerCalled)
-	assert.True(t, cancelCalled)
 }
 
 func TestSRTPProtectionProfileFromDTLS(t *testing.T) {
@@ -611,4 +569,34 @@ func TestSRTPProtectionProfileFromDTLS(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+// Stop holds the transport lock while it closes the DTLS connection, and closing
+// waits for a running handshake. The handshake's certificate check must
+// therefore finish without that lock, or Stop deadlocks mid-handshake.
+func TestDTLSTransport_VerifyPeerCertificateWithoutTransportLock(t *testing.T) {
+	lim := test.TimeOut(5 * time.Second)
+	defer lim.Stop()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	certificate, err := GenerateCertificate(key)
+	require.NoError(t, err)
+	fingerprints, err := certificate.GetFingerprints()
+	require.NoError(t, err)
+	raw := certificate.x509Cert.Raw
+
+	transport := &DTLSTransport{api: NewAPI(), remoteParameters: DTLSParameters{Fingerprints: fingerprints}}
+	transport.lock.Lock()
+	defer transport.lock.Unlock()
+
+	verified := make(chan error, 1)
+	go func() { verified <- transport.verifyPeerCertificateFunc()([][]byte{raw}, nil) }()
+	select {
+	case err := <-verified:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "certificate verification waited for the transport lock")
+	}
+	assert.Equal(t, raw, transport.GetRemoteCertificate())
 }

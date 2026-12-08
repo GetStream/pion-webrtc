@@ -7,15 +7,28 @@ package webrtc
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
-	"github.com/pion/webrtc/v4/internal/mux"
+	"github.com/pion/transport/v5/packetio"
+	"github.com/pion/webrtc/v4/internal/netconn"
 	"github.com/pion/webrtc/v4/internal/util"
+)
+
+const maxPendingTransportPackets = 15
+
+type iceEndpointKind uint8
+
+const (
+	iceEndpointSRTP iceEndpointKind = iota
+	iceEndpointSRTCP
 )
 
 // ICETransport allows an application access to information about the ICE
@@ -32,8 +45,32 @@ type ICETransport struct {
 	state atomic.Value // ICETransportState
 
 	gatherer *ICEGatherer
-	conn     *ice.Conn
-	mux      *mux.Mux
+	// conn, readLoopDone, and connClosed are guarded by connLock, not lock:
+	// the ICE agent's SPED callback reads conn (to answer DTLS and to name the
+	// remote address) from inside the agent's task loop, while methods holding
+	// lock call into that same loop (haveRemoteCredentialsChange,
+	// setRemoteCredentials, AddRemoteCandidate, ...). StartContext also publishes
+	// conn and starts readLoop under connLock before reacquiring lock so a SPED
+	// handshake completing while another goroutine holds lock never sees a nil
+	// conn or delayed direct UDP reads. Never call the agent with connLock held.
+	connLock     sync.RWMutex
+	conn         net.Conn
+	readLoopDone chan struct{}
+	connClosed   bool
+
+	packetLock     sync.Mutex
+	dtlsHandler    func([]byte) error
+	dtlsOnClose    func()
+	endpoints      [2]*netconn.Conn
+	pendingPackets [][]byte
+
+	// spedAgent is the agent SPED is enabled on, or nil. See enableSPED.
+	spedAgent       atomic.Pointer[ice.Agent]
+	spedOnConnected func()
+	spedConnected   sync.Once
+	// dtlsBytesSent counts the DTLS datagrams written with ice.Agent.WriteDTLS,
+	// which ice.Conn.BytesSent does not count.
+	dtlsBytesSent atomic.Uint64
 
 	ctxCancel func()
 
@@ -121,11 +158,15 @@ func (t *ICETransport) StartContext(
 		return fmt.Errorf("%w: unable to start ICETransport", errICEAgentNotExist)
 	}
 
+	spedOnConnected := t.spedOnConnected
 	if err := agent.OnConnectionStateChange(func(iceState ice.ConnectionState) {
 		state := newICETransportStateFromICE(iceState)
 
 		t.setState(state)
 		t.onConnectionStateChange(state)
+		if iceState == ice.ConnectionStateConnected && spedOnConnected != nil {
+			t.spedConnected.Do(spedOnConnected)
+		}
 	}); err != nil {
 		return err
 	}
@@ -153,6 +194,7 @@ func (t *ICETransport) StartContext(
 	callerCtx := ctx
 	operationCtx, ctxCancel := context.WithCancel(callerCtx)
 	t.ctxCancel = ctxCancel
+	receiveMTU := t.gatherer.api.settingEngine.getReceiveMTU()
 
 	// Drop the lock here to allow ICE candidates to be
 	// added so that the agent can complete a connection
@@ -162,20 +204,41 @@ func (t *ICETransport) StartContext(
 	var err error
 	switch *role {
 	case ICERoleControlling:
-		iceConn, err = agent.Dial(operationCtx,
-			params.UsernameFragment,
-			params.Password)
+		iceConn, err = agent.StartDial(params.UsernameFragment, params.Password)
 
 	case ICERoleControlled:
-		iceConn, err = agent.Accept(operationCtx,
-			params.UsernameFragment,
-			params.Password)
+		iceConn, err = agent.StartAccept(params.UsernameFragment, params.Password)
 
 	default:
 		err = errICERoleUnknown
 	}
+	// With SPED, DTLS runs during the connectivity checks, so do not wait for them.
+	if err == nil && t.spedAgent.Load() == nil {
+		err = agent.AwaitConnect(operationCtx)
+	}
 
-	// Reacquire the lock to set the connection/mux
+	// Publish conn and start readLoop under connLock before waiting on t.lock:
+	// StartAccept/StartDial has already started the ICE agent, so with SPED
+	// handleEmbeddedDTLS can complete DTLS while another goroutine holds t.lock
+	// (e.g. renegotiation or AddRemoteCandidate).
+	closedDuringStart := false
+	if err == nil {
+		t.connLock.Lock()
+		if t.connClosed {
+			closedDuringStart = true
+		} else {
+			t.conn = iceConn
+			t.readLoopDone = make(chan struct{})
+			go t.readLoop(iceConn, receiveMTU, t.readLoopDone)
+		}
+		t.connLock.Unlock()
+
+		if closedDuringStart {
+			_ = iceConn.Close()
+		}
+	}
+
+	// Reacquire the lock to finish startup or clean up on error.
 	t.lock.Lock()
 	if err != nil {
 		if ctxErr := callerCtx.Err(); ctxErr != nil {
@@ -192,18 +255,9 @@ func (t *ICETransport) StartContext(
 		return err
 	}
 
-	if t.State() == ICETransportStateClosed {
+	if closedDuringStart || t.State() == ICETransportStateClosed {
 		return errICETransportClosed
 	}
-
-	t.conn = iceConn
-
-	config := mux.Config{
-		Conn:          t.conn,
-		BufferSize:    int(t.gatherer.api.settingEngine.getReceiveMTU()), //nolint:gosec // G115
-		LoggerFactory: t.loggerFactory,
-	}
-	t.mux = mux.NewMux(config)
 
 	return nil
 }
@@ -249,19 +303,25 @@ func (t *ICETransport) stop(shouldGracefullyClose bool) error {
 		t.ctxCancel()
 	}
 
-	// mux and gatherer can only be set when ICETransport.State != Closed.
-	mux := t.mux
+	t.connLock.Lock()
+	t.connClosed = true
+	conn := t.conn
+	readLoopDone := t.readLoopDone
+	t.connLock.Unlock()
+
 	gatherer := t.gatherer
 	t.lock.Unlock()
 
-	if mux != nil {
+	if conn != nil {
 		var closeErrs []error
 		if shouldGracefullyClose && gatherer != nil {
-			// we can't access icegatherer/icetransport.Close via
-			// mux's net.Conn Close so we call it earlier here.
 			closeErrs = append(closeErrs, gatherer.GracefulClose())
 		}
-		closeErrs = append(closeErrs, mux.Close())
+		closeErrs = append(closeErrs, conn.Close())
+		if readLoopDone != nil {
+			<-readLoopDone
+		}
+		t.closeEndpoints()
 
 		return util.FlattenErrs(closeErrs)
 	} else if gatherer != nil {
@@ -411,11 +471,347 @@ func (t *ICETransport) setState(i ICETransportState) {
 	t.state.Store(i)
 }
 
-func (t *ICETransport) newEndpoint(f mux.MatchFunc) *mux.Endpoint {
+func (t *ICETransport) newEndpoint(kind iceEndpointKind) *netconn.Conn {
+	endpoint := netconn.New(netconn.Config{
+		Write:            t.write,
+		LocalAddr:        t.localAddr,
+		RemoteAddr:       t.remoteAddr,
+		SetWriteDeadline: t.setWriteDeadline,
+		OnClose:          t.removeEndpoint,
+	})
+
+	t.packetLock.Lock()
+	t.endpoints[kind] = endpoint
+	pending := t.takePendingPacketsLocked(endpointMatcher(kind))
+	t.packetLock.Unlock()
+
+	for _, packet := range pending {
+		t.handlePacket(endpoint.Push, packet)
+	}
+
+	return endpoint
+}
+
+func endpointMatcher(kind iceEndpointKind) func([]byte) bool {
+	if kind == iceEndpointSRTP {
+		return matchSRTP
+	}
+
+	return matchSRTCP
+}
+
+// setDTLSHandler sets the handler for inbound DTLS datagrams. onClose, if not nil,
+// is called once when the ICETransport is stopped while the handler is set.
+func (t *ICETransport) setDTLSHandler(handler func([]byte) error, onClose func()) {
+	t.packetLock.Lock()
+	t.dtlsHandler = handler
+	t.dtlsOnClose = onClose
+	var pending [][]byte
+	if handler != nil {
+		pending = t.takePendingPacketsLocked(matchDTLS)
+	}
+	t.packetLock.Unlock()
+
+	for _, packet := range pending {
+		t.handlePacket(handler, packet)
+	}
+}
+
+func (t *ICETransport) removeEndpoint(endpoint *netconn.Conn) {
+	t.packetLock.Lock()
+	defer t.packetLock.Unlock()
+
+	for kind, current := range t.endpoints {
+		if current == endpoint {
+			t.endpoints[kind] = nil
+		}
+	}
+}
+
+func (t *ICETransport) readLoop(conn net.Conn, receiveMTU uint, done chan<- struct{}) {
+	defer close(done)
+
+	buffer := make([]byte, receiveMTU)
+	for {
+		n, err := conn.Read(buffer)
+		switch {
+		case errors.Is(err, io.EOF), errors.Is(err, ice.ErrClosed):
+			return
+		case errors.Is(err, io.ErrShortBuffer), errors.Is(err, packetio.ErrTimeout):
+			t.log.Errorf("failed to read WebRTC packet: %v", err)
+
+			continue
+		case err != nil:
+			t.log.Errorf("WebRTC packet read loop ended: %v", err)
+
+			return
+		}
+
+		t.dispatchPacket(buffer[:n])
+	}
+}
+
+func (t *ICETransport) dispatchPacket(packet []byte) {
+	if len(packet) == 0 {
+		t.log.Warnf("unable to dispatch zero length packet")
+
+		return
+	}
+
+	t.reportToSPED(packet)
+
+	t.packetLock.Lock()
+	var handler func([]byte) error
+	switch {
+	case matchDTLS(packet):
+		handler = t.dtlsHandler
+	case matchSRTP(packet):
+		if endpoint := t.endpoints[iceEndpointSRTP]; endpoint != nil {
+			handler = endpoint.Push
+		}
+	case matchSRTCP(packet):
+		if endpoint := t.endpoints[iceEndpointSRTCP]; endpoint != nil {
+			handler = endpoint.Push
+		}
+	}
+	if handler == nil {
+		if len(t.pendingPackets) < maxPendingTransportPackets {
+			t.pendingPackets = append(t.pendingPackets, append([]byte(nil), packet...))
+		} else {
+			t.log.Warnf("no handler for packet starting with %d; pending queue is full", packet[0])
+		}
+		t.packetLock.Unlock()
+
+		return
+	}
+	t.packetLock.Unlock()
+
+	t.handlePacket(handler, packet)
+}
+
+func (t *ICETransport) handlePacket(handler func([]byte) error, packet []byte) {
+	if err := handler(packet); err != nil && !errors.Is(err, packetio.ErrFull) {
+		t.log.Warnf("failed to dispatch WebRTC packet: %v", err)
+	}
+}
+
+func (t *ICETransport) takePendingPacketsLocked(match func([]byte) bool) [][]byte {
+	matched := make([][]byte, 0, len(t.pendingPackets))
+	remaining := make([][]byte, 0, len(t.pendingPackets))
+	for _, packet := range t.pendingPackets {
+		if match(packet) {
+			matched = append(matched, packet)
+		} else {
+			remaining = append(remaining, packet)
+		}
+	}
+	t.pendingPackets = remaining
+
+	return matched
+}
+
+func (t *ICETransport) closeEndpoints() {
+	t.packetLock.Lock()
+	endpoints := t.endpoints
+	dtlsOnClose := t.dtlsOnClose
+	t.dtlsHandler = nil
+	t.dtlsOnClose = nil
+	t.endpoints = [2]*netconn.Conn{}
+	t.packetLock.Unlock()
+
+	if dtlsOnClose != nil {
+		dtlsOnClose()
+	}
+
+	for _, endpoint := range endpoints {
+		if endpoint != nil {
+			_ = endpoint.Close()
+		}
+	}
+}
+
+func (t *ICETransport) getConn() net.Conn {
+	t.connLock.RLock()
+	defer t.connLock.RUnlock()
+
+	return t.conn
+}
+
+func (t *ICETransport) write(packet []byte) (int, error) {
+	conn := t.getConn()
+	if conn == nil {
+		return 0, io.ErrClosedPipe
+	}
+
+	n, err := conn.Write(packet)
+	if errors.Is(err, ice.ErrNoCandidatePairs) {
+		return 0, nil
+	}
+	if errors.Is(err, ice.ErrClosed) {
+		return 0, io.ErrClosedPipe
+	}
+
+	return n, err
+}
+
+// enableSPED enables SPED (DTLS in STUN) on the ICE agent. It must be called
+// before Start, with the role Start will get, which the DTLS role depends on:
+// the agent then carries SPED attributes from its first check, and Start
+// returns without waiting for the checks. DTLS datagrams embedded in STUN go
+// to the DTLS handler, and onConnected runs once, when ICE first connects.
+func (t *ICETransport) enableSPED(role ICERole, onConnected func()) error {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	return t.mux.NewEndpoint(f)
+	if err := t.ensureGatherer(); err != nil {
+		return err
+	}
+	agent := t.gatherer.getAgent()
+	if agent == nil {
+		return fmt.Errorf("%w: unable to enable SPED", errICEAgentNotExist)
+	}
+	if err := agent.EnableSPED(); err != nil {
+		return err
+	}
+	agent.SetDTLSCallback(t.handleEmbeddedDTLS)
+	t.role = role
+	t.spedOnConnected = onConnected
+	t.spedAgent.Store(agent)
+
+	return nil
+}
+
+// reportToSPED reports a DTLS datagram received directly, which SPED acknowledges,
+// and SRTP or SRTCP, which completes SPED once the local handshake is complete.
+func (t *ICETransport) reportToSPED(packet []byte) {
+	agent := t.spedAgent.Load()
+	switch {
+	case agent == nil:
+	case matchDTLS(packet):
+		agent.ReportDTLSPacket(packet)
+	case matchRange(128, 191, packet):
+		agent.ApplicationDataReceived()
+	}
+}
+
+// SPEDState returns the state of SPED (DTLS in STUN) on this transport:
+// ice.SPEDStateDisabled when it was not negotiated, ice.SPEDStateOff when the
+// peer did not use it, and ice.SPEDStateComplete once the DTLS handshake
+// completed through it.
+func (t *ICETransport) SPEDState() ice.SPEDState {
+	if agent := t.spedAgent.Load(); agent != nil {
+		return agent.SPEDState()
+	}
+
+	return ice.SPEDStateDisabled
+}
+
+// handleEmbeddedDTLS runs on the ICE agent's loop for each DTLS datagram
+// embedded in STUN, before the Binding response is built. The DTLS handler
+// processes it synchronously, so a flight it produces rides the response.
+func (t *ICETransport) handleEmbeddedDTLS(packet []byte, _ net.Addr) {
+	t.packetLock.Lock()
+	handler := t.dtlsHandler
+	t.packetLock.Unlock()
+
+	if handler != nil {
+		t.handlePacket(handler, packet)
+	}
+}
+
+// writeDTLSFlight sends a batch of datagrams DTLS produced while SPED is
+// enabled: in STUN while SPED is active, and directly as soon as a pair is
+// usable, as libwebrtc does. It never waits for the ICE agent's loop, so it
+// may run from handleEmbeddedDTLS.
+func (t *ICETransport) writeDTLSFlight(flight [][]byte) error {
+	agent := t.spedAgent.Load()
+	if agent.Piggyback(flight) {
+		switch agent.SPEDState() { //nolint:exhaustive
+		case ice.SPEDStateTentative, ice.SPEDStateConfirmed, ice.SPEDStatePending:
+		default:
+			// The agent holds the flight and sends it on the pair ICE selects.
+			return nil
+		}
+		for _, datagram := range flight {
+			_, _ = t.writeDTLS(datagram)
+		}
+
+		return nil
+	}
+
+	for _, datagram := range flight {
+		if _, err := t.writeDTLS(datagram); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// writeDTLS writes one DTLS datagram directly while SPED is enabled, on the
+// selected pair or, before ICE selects one, on a pair SPED found usable. It
+// never waits for the ICE agent's loop.
+func (t *ICETransport) writeDTLS(datagram []byte) (int, error) {
+	n, err := t.spedAgent.Load().WriteDTLS(datagram)
+	switch {
+	case errors.Is(err, ice.ErrNoCandidatePairs):
+		return 0, nil
+	case errors.Is(err, ice.ErrClosed):
+		return 0, io.ErrClosedPipe
+	}
+	t.dtlsBytesSent.Add(uint64(n)) //nolint:gosec // G115, n is never negative
+
+	return n, err
+}
+
+// selectedPairRTT returns the round-trip time ICE measured on the selected
+// pair, and false when there is no measurement.
+func (t *ICETransport) selectedPairRTT() (time.Duration, bool) {
+	stats, ok := t.GetSelectedCandidatePairStats()
+	if !ok || stats.ResponsesReceived == 0 {
+		return 0, false
+	}
+
+	return time.Duration(stats.CurrentRoundTripTime * float64(time.Second)), true
+}
+
+func (t *ICETransport) localAddr() net.Addr {
+	conn := t.getConn()
+	if conn == nil {
+		return nil
+	}
+
+	return conn.LocalAddr()
+}
+
+func (t *ICETransport) remoteAddr() net.Addr {
+	conn := t.getConn()
+	if conn == nil {
+		return nil
+	}
+
+	return conn.RemoteAddr()
+}
+
+func (t *ICETransport) setWriteDeadline(deadline time.Time) error {
+	conn := t.getConn()
+	if conn == nil {
+		return io.ErrClosedPipe
+	}
+
+	return conn.SetWriteDeadline(deadline)
+}
+
+func matchDTLS(packet []byte) bool  { return matchRange(20, 63, packet) }
+func matchSRTP(packet []byte) bool  { return matchRange(128, 191, packet) && !isRTCP(packet) }
+func matchSRTCP(packet []byte) bool { return matchRange(128, 191, packet) && isRTCP(packet) }
+
+func matchRange(lower, upper byte, packet []byte) bool {
+	return len(packet) != 0 && packet[0] >= lower && packet[0] <= upper
+}
+
+func isRTCP(packet []byte) bool {
+	return len(packet) >= 4 && packet[1] >= 192 && packet[1] <= 223
 }
 
 func (t *ICETransport) ensureGatherer() error {
@@ -432,9 +828,7 @@ func (t *ICETransport) ensureGatherer() error {
 
 // Stats reports the current statistics of the ICETransport.
 func (t *ICETransport) Stats() TransportStats {
-	t.lock.RLock()
-	conn := t.conn
-	t.lock.RUnlock()
+	conn := t.getConn()
 
 	stats := TransportStats{
 		Timestamp: statsTimestampFrom(time.Now()),
@@ -442,9 +836,15 @@ func (t *ICETransport) Stats() TransportStats {
 		ID:        "iceTransport",
 	}
 	if conn != nil {
-		stats.BytesSent = conn.BytesSent()
-		stats.BytesReceived = conn.BytesReceived()
+		if connWithStats, ok := conn.(interface {
+			BytesSent() uint64
+			BytesReceived() uint64
+		}); ok {
+			stats.BytesSent = connWithStats.BytesSent()
+			stats.BytesReceived = connWithStats.BytesReceived()
+		}
 	}
+	stats.BytesSent += t.dtlsBytesSent.Load()
 
 	return stats
 }

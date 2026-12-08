@@ -8,12 +8,14 @@ package webrtc
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/logging"
 	"github.com/pion/transport/v5/test"
 	"github.com/stretchr/testify/assert"
 )
@@ -257,4 +259,194 @@ func TestICETransport_GetLocalAndRemoteParameters(t *testing.T) {
 	assert.Equal(t, answerLocalParameters.Password, offerRemoteParameters.Password)
 
 	closePairNow(t, offerer, answerer)
+}
+
+func TestICETransport_DispatchPacket(t *testing.T) {
+	iceTransport := NewICETransport(nil, logging.NewDefaultLoggerFactory())
+
+	dtls12Packet := []byte{22, 0xfe, 0xfd, 0}
+	dtls13Packet := []byte{0x2f, 1, 2, 3} // DTLS 1.3 unified header, epoch 3
+	rtpPacket := []byte{0x80, 96, 0, 1}
+	rtcpPacket := []byte{0x80, 200, 0, 1}
+
+	// Packets that arrive before their handler exists are queued.
+	for _, packet := range [][]byte{dtls12Packet, rtpPacket, dtls13Packet, rtcpPacket} {
+		iceTransport.dispatchPacket(packet)
+	}
+
+	var dtlsPackets [][]byte
+	dtlsClosed := 0
+	iceTransport.setDTLSHandler(func(packet []byte) error {
+		dtlsPackets = append(dtlsPackets, append([]byte(nil), packet...))
+
+		return nil
+	}, func() { dtlsClosed++ })
+	assert.Equal(t, [][]byte{dtls12Packet, dtls13Packet}, dtlsPackets)
+
+	srtpEndpoint := iceTransport.newEndpoint(iceEndpointSRTP)
+	srtcpEndpoint := iceTransport.newEndpoint(iceEndpointSRTCP)
+	buf := make([]byte, 16)
+	n, err := srtpEndpoint.Read(buf)
+	assert.NoError(t, err)
+	assert.Equal(t, rtpPacket, buf[:n])
+	n, err = srtcpEndpoint.Read(buf)
+	assert.NoError(t, err)
+	assert.Equal(t, rtcpPacket, buf[:n])
+
+	// Once a handler is set, packets go straight to it.
+	iceTransport.dispatchPacket(dtls13Packet)
+	assert.Len(t, dtlsPackets, 3)
+
+	// Stopping the transport closes the endpoints and tells DTLS once.
+	iceTransport.closeEndpoints()
+	iceTransport.closeEndpoints()
+	assert.Equal(t, 1, dtlsClosed)
+	_, err = srtpEndpoint.Read(buf)
+	assert.ErrorIs(t, err, io.EOF)
+}
+
+func TestICETransport_DispatchPacketPendingLimit(t *testing.T) {
+	iceTransport := NewICETransport(nil, logging.NewDefaultLoggerFactory())
+
+	for i := range maxPendingTransportPackets + 5 {
+		iceTransport.dispatchPacket([]byte{22, byte(i)})
+	}
+
+	received := 0
+	iceTransport.setDTLSHandler(func([]byte) error {
+		received++
+
+		return nil
+	}, nil)
+	assert.Equal(t, maxPendingTransportPackets, received)
+}
+
+// The ICE agent's SPED callback answers DTLS and names the remote address through
+// getConn, from inside the agent's task loop, while haveRemoteCredentialsChange (on
+// every renegotiation) and other methods hold the transport lock and wait for that
+// loop. getConn must not wait for the transport lock, or the two deadlock.
+func TestICETransport_GetConnDoesNotWaitForTheTransportLock(t *testing.T) {
+	transport := NewICETransport(nil, logging.NewDefaultLoggerFactory())
+	transport.lock.Lock()
+	defer transport.lock.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		_ = transport.getConn()
+		_ = transport.remoteAddr()
+		_, _ = transport.write([]byte{0})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		assert.Fail(t, "getConn waited for the transport lock")
+	}
+}
+
+// StartContext must publish conn and start readLoop before waiting on t.lock:
+// with SPED, StartAccept/StartDial already allows handleEmbeddedDTLS to finish
+// DTLS while another goroutine holds t.lock (e.g. AddRemoteCandidate or
+// renegotiation), so waiting on t.lock first would leave t.conn == nil (making
+// SRTP/SCTP writes fail with io.ErrClosedPipe) and delay direct UDP reads.
+func TestICETransport_StartContextPublishesConnBeforeTransportLock(t *testing.T) {
+	report := test.CheckRoutines(t)
+	defer report()
+
+	lim := test.TimeOut(30 * time.Second)
+	defer lim.Stop()
+
+	api := NewAPI()
+	gathererA, err := api.NewICEGatherer(ICEGatherOptions{})
+	assert.NoError(t, err)
+	gathererB, err := api.NewICEGatherer(ICEGatherOptions{})
+	assert.NoError(t, err)
+
+	gatherComplete := func(g *ICEGatherer) []ICECandidate {
+		done := make(chan struct{})
+		g.OnLocalCandidate(func(c *ICECandidate) {
+			if c == nil {
+				close(done)
+			}
+		})
+		assert.NoError(t, g.Gather())
+		<-done
+		candidates, candErr := g.GetLocalCandidates()
+		assert.NoError(t, candErr)
+
+		return candidates
+	}
+	candsA := gatherComplete(gathererA)
+	candsB := gatherComplete(gathererB)
+
+	paramsA, err := gathererA.GetLocalParameters()
+	assert.NoError(t, err)
+	paramsB, err := gathererB.GetLocalParameters()
+	assert.NoError(t, err)
+
+	transportA := api.NewICETransport(gathererA)
+	transportB := api.NewICETransport(gathererB)
+
+	receivedDTLS := make(chan []byte, 1)
+	transportA.setDTLSHandler(func(packet []byte) error {
+		select {
+		case receivedDTLS <- append([]byte(nil), packet...):
+		default:
+		}
+
+		return nil
+	}, nil)
+
+	assert.NoError(t, transportA.SetRemoteCandidates(candsB))
+	assert.NoError(t, transportB.SetRemoteCandidates(candsA))
+
+	controlling := ICERoleControlling
+	controlled := ICERoleControlled
+
+	startAErr := make(chan error, 1)
+	go func() {
+		startAErr <- transportA.StartContext(context.Background(), nil, paramsB, &controlling)
+	}()
+
+	// Wait until StartContext on transportA has released t.lock and entered AwaitConnect.
+	if !assert.Eventually(t, func() bool {
+		transportA.lock.RLock()
+		defer transportA.lock.RUnlock()
+
+		return transportA.ctxCancel != nil
+	}, 5*time.Second, time.Millisecond) {
+		return
+	}
+
+	// Hold transportA.lock so StartContext cannot finish reacquiring it once ICE connects.
+	transportA.lock.Lock()
+
+	// Start transportB so ICE connects and transportA's AwaitConnect unblocks.
+	assert.NoError(t, transportB.StartContext(context.Background(), nil, paramsA, &controlled))
+
+	// Even while transportA.lock is still held, conn must be published and writable,
+	// and readLoop must already be dispatching direct UDP packets.
+	assert.Eventually(t, func() bool {
+		return transportA.getConn() != nil
+	}, 5*time.Second, time.Millisecond)
+
+	_, writeErr := transportA.write([]byte{22, 0xfe, 0xfd, 0x01})
+	assert.NoError(t, writeErr)
+
+	wantPacket := []byte{22, 0xfe, 0xfd, 0x02}
+	_, writeErr = transportB.write(wantPacket)
+	assert.NoError(t, writeErr)
+
+	select {
+	case got := <-receivedDTLS:
+		assert.Equal(t, wantPacket, got)
+	case <-time.After(5 * time.Second):
+		assert.Fail(t, "readLoop did not dispatch packet while transportA.lock was held")
+	}
+
+	transportA.lock.Unlock()
+	assert.NoError(t, <-startAErr)
+
+	assert.NoError(t, transportA.GracefulStop())
+	assert.NoError(t, transportB.GracefulStop())
 }

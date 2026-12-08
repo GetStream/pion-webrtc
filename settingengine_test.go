@@ -14,9 +14,11 @@ import (
 	"time"
 
 	"github.com/pion/datachannel"
-	"github.com/pion/dtls/v3"
-	"github.com/pion/dtls/v3/pkg/crypto/elliptic"
-	"github.com/pion/dtls/v3/pkg/protocol/handshake"
+	"github.com/pion/dtls/v4"
+	dtlsCipherSuite "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
+	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/ice/v4"
 	"github.com/pion/stun/v4"
 	"github.com/pion/transport/v5/test"
@@ -393,8 +395,8 @@ func TestSetHooks(t *testing.T) {
 	settingEngine.SetDTLSServerHelloMessageHook(func(msg handshake.MessageServerHello) handshake.Message {
 		return &msg
 	})
-	settingEngine.SetDTLSCertificateRequestMessageHook(func(msg handshake.MessageCertificateRequest) handshake.Message {
-		return &msg
+	settingEngine.SetDTLSCertificateRequestMessageHook(func(msg handshake.Message) handshake.Message {
+		return msg
 	})
 
 	assert.NotNil(t, settingEngine.dtls.clientHelloMessageHook, "Failed to set DTLS Client Hello Hook")
@@ -620,6 +622,34 @@ func TestSettingEngine_MediaEngineAndMTUFlags(t *testing.T) {
 	assert.Equal(t, uint(1337), se.receiveMTU)
 }
 
+func TestSetDTLSVersionRange(t *testing.T) {
+	s := SettingEngine{}
+	assert.Zero(t, s.dtls.minVersion, "DTLS 1.2 only unless configured")
+	assert.Zero(t, s.dtls.maxVersion, "DTLS 1.2 only unless configured")
+
+	for _, versions := range [][2]protocol.Version{
+		{protocol.Version1_2, protocol.Version1_2},
+		{protocol.Version1_2, protocol.Version1_3},
+		{protocol.Version1_3, protocol.Version1_3},
+	} {
+		assert.NoError(t, s.SetDTLSVersionRange(versions[0], versions[1]))
+		assert.Equal(t, versions[0], s.dtls.minVersion)
+		assert.Equal(t, versions[1], s.dtls.maxVersion)
+	}
+
+	s = SettingEngine{}
+	for _, versions := range [][2]protocol.Version{
+		{protocol.Version1_3, protocol.Version1_2},
+		{protocol.Version1_0, protocol.Version1_2},
+		{protocol.Version1_2, 0},
+		{0, 0},
+	} {
+		assert.ErrorIs(t, s.SetDTLSVersionRange(versions[0], versions[1]), errSettingEngineDTLSVersionRange)
+		assert.Zero(t, s.dtls.minVersion)
+		assert.Zero(t, s.dtls.maxVersion)
+	}
+}
+
 func TestSettingEngine_DTLSSetters(t *testing.T) {
 	var se SettingEngine
 
@@ -637,11 +667,14 @@ func TestSettingEngine_DTLSSetters(t *testing.T) {
 	se.SetDTLSClientCAs(clientCAs)
 	se.SetDTLSRootCAs(rootCAs)
 	se.SetDTLSKeyLogWriter(&keyBuf)
-	se.SetDTLSCipherSuites(dtls.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256)
+	se.SetDTLSCipherSuites(
+		dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8,
+		dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+	)
 	se.SetDTLSSupportedProtocols("webrtc")
 
 	called := false
-	se.SetDTLSCustomerCipherSuites(func() []dtls.CipherSuite {
+	se.SetDTLSCustomerCipherSuites(func() []dtlsCipherSuite.Suite {
 		called = true
 
 		return nil
@@ -656,7 +689,10 @@ func TestSettingEngine_DTLSSetters(t *testing.T) {
 	assert.Equal(t, rootCAs, se.dtls.rootCAs)
 	_, _ = se.dtls.keyLogWriter.Write([]byte("test"))
 	assert.NotZero(t, keyBuf.Len())
-	assert.Equal(t, []dtls.CipherSuiteID{dtls.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8, dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}, se.dtls.cipherSuites)
+	assert.Equal(t, []dtlsCipherSuite.ID{
+		dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8,
+		dtlsCipherSuite.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+	}, se.dtls.cipherSuites)
 	_ = se.dtls.customCipherSuites()
 	assert.Equal(t, []string{"webrtc"}, se.dtls.supportedProtocols)
 	assert.True(t, called)
