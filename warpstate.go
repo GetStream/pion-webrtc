@@ -21,24 +21,13 @@ type WARPState struct {
 	// ice.SPEDStateDisabled when it was not negotiated, ice.SPEDStateOff after
 	// a fallback, ice.SPEDStateComplete once the handshake finished inside STUN.
 	SPED ice.SPEDState
-
-	// SNAP is true once the SCTP association was started from the sctp-init
-	// attributes of both descriptions (draft-hancke-tsvwg-snap), without the
-	// SCTP handshake.
-	SNAP bool
-
-	// NegotiatedDataChannel is true once a data channel created with
-	// Negotiated: true has opened. Such a channel needs no DCEP exchange.
-	NegotiatedDataChannel bool
 }
 
 // WARPState returns what the PeerConnection has negotiated so far. It does not
 // block, so it is safe to call from any callback.
 func (pc *PeerConnection) WARPState() WARPState {
 	state := WARPState{
-		SPED:                  pc.iceTransport.SPEDState(),
-		SNAP:                  pc.sctpTransport.snap.Load(),
-		NegotiatedDataChannel: pc.sctpTransport.negotiatedDataChannelOpened.Load(),
+		SPED: pc.iceTransport.SPEDState(),
 	}
 	state.DTLSVersion, _ = pc.dtlsTransport.NegotiatedVersion()
 
