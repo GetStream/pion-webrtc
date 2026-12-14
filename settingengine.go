@@ -13,9 +13,11 @@ import (
 	"net"
 	"time"
 
-	"github.com/pion/dtls/v3"
-	dtlsElliptic "github.com/pion/dtls/v3/pkg/crypto/elliptic"
-	"github.com/pion/dtls/v3/pkg/protocol/handshake"
+	"github.com/pion/dtls/v4"
+	dtlsCipherSuite "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
+	dtlsElliptic "github.com/pion/dtls/v4/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/dtls/v4/pkg/protocol/handshake"
 	"github.com/pion/ice/v4"
 	"github.com/pion/logging"
 	"github.com/pion/stun/v4"
@@ -77,12 +79,13 @@ type SettingEngine struct {
 		clientCAs                     *x509.CertPool
 		rootCAs                       *x509.CertPool
 		keyLogWriter                  io.Writer
-		cipherSuites                  []dtls.CipherSuiteID
-		customCipherSuites            func() []dtls.CipherSuite
+		cipherSuites                  []dtlsCipherSuite.ID
+		customCipherSuites            func() []dtlsCipherSuite.Suite
 		clientHelloMessageHook        func(handshake.MessageClientHello) handshake.Message
 		serverHelloMessageHook        func(handshake.MessageServerHello) handshake.Message
-		certificateRequestMessageHook func(handshake.MessageCertificateRequest) handshake.Message
+		certificateRequestMessageHook func(handshake.Message) handshake.Message
 		supportedProtocols            []string
+		minVersion, maxVersion        protocol.Version
 	}
 	sctp struct {
 		maxReceiveBufferSize uint32
@@ -93,6 +96,10 @@ type SettingEngine struct {
 		fastRtxWnd           uint32
 		cwndCAStep           uint32
 		enableSnap           bool
+	}
+	sped struct {
+		enabled           bool
+		answeringDTLSRole DTLSRole
 	}
 	sdpMediaLevelFingerprints                 bool
 	answeringDTLSRole                         DTLSRole
@@ -417,6 +424,32 @@ func (e *SettingEngine) SetAnsweringDTLSRole(role DTLSRole) error {
 	return nil
 }
 
+// SetAnsweringDTLSRoleWithSPED sets the DTLS role of an answer to an offer that
+// negotiates SPED (see EnableSped), in place of SetAnsweringDTLSRole. An
+// answerer that is the DTLS server (DTLSRoleServer, a=setup:passive) receives
+// the offerer's ClientHello in its first connectivity check, and so saves a
+// round trip. Answers to offers without SPED keep the role SetAnsweringDTLSRole
+// selects, since a passive answer costs a peer without SPED half a round trip.
+func (e *SettingEngine) SetAnsweringDTLSRoleWithSPED(role DTLSRole) error {
+	if role != DTLSRoleClient && role != DTLSRoleServer {
+		return errSettingEngineSetAnsweringDTLSRole
+	}
+
+	e.sped.answeringDTLSRole = role
+
+	return nil
+}
+
+// answeringRole returns the DTLS role configured for an answer, which depends on
+// whether the offer negotiates SPED.
+func (e *SettingEngine) answeringRole(sped bool) DTLSRole {
+	if sped && e.sped.answeringDTLSRole != DTLSRoleUnknown {
+		return e.sped.answeringDTLSRole
+	}
+
+	return e.answeringDTLSRole
+}
+
 // SetNet sets the Net instance that is passed to pion/ice
 //
 // Net is an network interface layer for Pion, allowing users to replace
@@ -558,6 +591,53 @@ func (e *SettingEngine) SetDTLSInsecureSkipHelloVerify(skip bool) {
 	e.dtls.insecureSkipHelloVerify = skip
 }
 
+// EnableSped enables SPED (STUN Protocol for Embedding DTLS, draft-hancke-webrtc-sped):
+// the DTLS handshake rides the ICE connectivity checks, which saves one round trip.
+//
+// An offer carries the "sped", "googspedv1" and "goog-sped-v1" ICE options, so that
+// libwebrtc answerers from M149 on use SPED, and SPED is used if the answer carries one
+// of them. An answer carries the SPED ICE options of the offer
+// ("sped", "googspedv1" or "goog-sped-v1"), and SPED is used if there is one. Either
+// peer can still turn it off in band, and the handshake then runs after ICE connects.
+//
+// While SPED is used, DTLS starts with the connectivity checks, uses a 900-byte MTU,
+// skips HelloVerifyRequest and the cookie HelloRetryRequest as a server, and does not
+// retransmit until ICE connects, then after about twice the ICE round-trip time.
+// Without SPED nothing changes. SetAnsweringDTLSRoleWithSPED sets the DTLS role of
+// answers to offers with SPED.
+func (e *SettingEngine) EnableSped(enable bool) {
+	e.sped.enabled = enable
+}
+
+// SetDTLSVersionRange sets the lowest and highest DTLS versions offered and accepted.
+// Only DTLS 1.2 is used by default. SetDTLSVersionRange(protocol.Version1_2, protocol.Version1_3)
+// enables DTLS 1.3 with DTLS 1.2 as fallback; the version is negotiated in the handshake.
+// As DTLS server, the DTLS 1.2 HelloVerifyRequest and the DTLS 1.3 cookie HelloRetryRequest
+// both follow SetDTLSInsecureSkipHelloVerify.
+func (e *SettingEngine) SetDTLSVersionRange(minVersion, maxVersion protocol.Version) error {
+	minRank, maxRank := dtlsVersionRank(minVersion), dtlsVersionRank(maxVersion)
+	if minRank == 0 || maxRank == 0 || minRank > maxRank {
+		return errSettingEngineDTLSVersionRange
+	}
+
+	e.dtls.minVersion = minVersion
+	e.dtls.maxVersion = maxVersion
+
+	return nil
+}
+
+// dtlsVersionRank orders the supported DTLS versions, whose wire values count down.
+func dtlsVersionRank(version protocol.Version) int {
+	switch version {
+	case protocol.Version1_2:
+		return 1
+	case protocol.Version1_3:
+		return 2
+	default:
+		return 0
+	}
+}
+
 // SetDTLSDisableInsecureSkipVerify sets the disable skip insecure verify flag for DTLS.
 // This controls whether a client verifies the server's certificate chain and host name.
 func (e *SettingEngine) SetDTLSDisableInsecureSkipVerify(disable bool) {
@@ -634,13 +714,13 @@ func (e *SettingEngine) SetSCTPMaxMessageSize(maxMessageSize uint32) {
 // SetDTLSCipherSuites allows the user to specify a list of DTLS CipherSuites.
 // This allow to control which ciphers implemented by pion/dtls are used during the DTLS handshake.
 // It can be used for DTLS connection hardening.
-func (e *SettingEngine) SetDTLSCipherSuites(cipherSuites ...dtls.CipherSuiteID) {
+func (e *SettingEngine) SetDTLSCipherSuites(cipherSuites ...dtlsCipherSuite.ID) {
 	e.dtls.cipherSuites = cipherSuites
 }
 
 // SetDTLSCustomerCipherSuites allows the user to specify a list of custom DTLS CipherSuites.
 // It allows to use custom/private DTLS CipherSuites in addition to the ones implemented by pion/dtls.
-func (e *SettingEngine) SetDTLSCustomerCipherSuites(customCipherSuites func() []dtls.CipherSuite) {
+func (e *SettingEngine) SetDTLSCustomerCipherSuites(customCipherSuites func() []dtlsCipherSuite.Suite) {
 	e.dtls.customCipherSuites = customCipherSuites
 }
 
@@ -657,9 +737,10 @@ func (e *SettingEngine) SetDTLSServerHelloMessageHook(hook func(handshake.Messag
 }
 
 // SetDTLSCertificateRequestMessageHook if not nil, is called when a DTLS Certificate Request message is sent
-// from a client. The returned handshake message replaces the original message.
+// from a client. The returned handshake message replaces the original message. The hook receives a
+// *dtls12.MessageCertificateRequest or a *dtls13.MessageCertificateRequest (pion/dtls/v4).
 func (e *SettingEngine) SetDTLSCertificateRequestMessageHook(
-	hook func(handshake.MessageCertificateRequest) handshake.Message,
+	hook func(handshake.Message) handshake.Message,
 ) {
 	e.dtls.certificateRequestMessageHook = hook
 }
